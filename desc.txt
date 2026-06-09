@@ -1,0 +1,9 @@
+pip install --upgrade "langgraph-cli[inmem]"
+langgraph new "xxxx"
+pip install -e .
+pip install -U langchain-google-genai
+pip install -U langchain-openai
+pip install -U langchain-anthropic
+pip install langgraph-sdk
+langgraph dev
+uvicorn server.main:app --reload --port 8000 

@@ -1,0 +1,189 @@
+"""
+HTTP client — replaces the old database/db.py direct-SQLite layer.
+
+All public functions have the **same signatures** as the removed db.py so
+that ui/login_window.py and ui/main_window.py need only change their import
+line, not their call sites.
+
+The base URL is set once at startup via configure() (called from main.py).
+
+Performance note
+----------------
+A module-level requests.Session is reused for all calls so that TCP
+connections to the local user-service are kept alive and reused, cutting
+per-call latency from ~20 ms (new socket) to ~1 ms (reused socket).
+"""
+
+from __future__ import annotations
+
+from typing import Optional
+
+import requests
+
+# ── Configuration ──────────────────────────────────────────────────────────
+
+_BASE_URL: str = "http://localhost:8000"
+_TIMEOUT: int = 10  # seconds
+
+# Single persistent session — reuses TCP connections (keep-alive)
+_SESSION: requests.Session = requests.Session()
+_SESSION.headers.update({"Content-Type": "application/json"})
+
+
+def configure(base_url: str) -> None:
+    """Set the user-service base URL.  Call this once before any other call."""
+    global _BASE_URL
+    _BASE_URL = base_url.rstrip("/")
+
+
+def _url(path: str) -> str:
+    return f"{_BASE_URL}{path}"
+
+
+def _raise(resp: requests.Response) -> None:
+    """Raise a RuntimeError with the server's detail message on non-2xx."""
+    if not resp.ok:
+        try:
+            detail = resp.json().get("detail", resp.text)
+        except Exception:
+            detail = resp.text
+        raise RuntimeError(detail)
+
+
+# ── Auth ───────────────────────────────────────────────────────────────────
+
+def register_user(username: str, password: str) -> dict | None:
+    """Register a new account.  Returns user dict or None if name taken."""
+    try:
+        resp = _SESSION.post(
+            _url("/auth/register"),
+            json={"username": username, "password": password},
+            timeout=_TIMEOUT,
+        )
+        if resp.status_code == 409:
+            return None          # username already taken
+        _raise(resp)
+        return resp.json()
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(f"Cannot reach the user service: {exc}") from exc
+
+
+def login_user(username: str, password: str) -> dict | None:
+    """Validate credentials.  Returns user dict or None if invalid."""
+    try:
+        resp = _SESSION.post(
+            _url("/auth/login"),
+            json={"username": username, "password": password},
+            timeout=_TIMEOUT,
+        )
+        if resp.status_code == 401:
+            return None          # wrong credentials
+        _raise(resp)
+        return resp.json()
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(f"Cannot reach the user service: {exc}") from exc
+
+
+# ── Agent slots ────────────────────────────────────────────────────────────
+
+def add_user_agent(
+    user_id: int,
+    agent_id: str,
+    agent_name: str,
+    description: str = "",
+) -> dict:
+    resp = _SESSION.post(
+        _url(f"/users/{user_id}/agents"),
+        json={"agent_id": agent_id, "agent_name": agent_name, "description": description},
+        timeout=_TIMEOUT,
+    )
+    _raise(resp)
+    return resp.json()
+
+
+def get_user_agents(user_id: int) -> list[dict]:
+    resp = _SESSION.get(_url(f"/users/{user_id}/agents"), timeout=_TIMEOUT)
+    _raise(resp)
+    return resp.json()
+
+
+def remove_user_agent(row_id: int, user_id: int) -> None:
+    resp = _SESSION.delete(
+        _url(f"/users/{user_id}/agents/{row_id}"),
+        timeout=_TIMEOUT,
+    )
+    _raise(resp)
+
+
+# ── Threads ────────────────────────────────────────────────────────────────
+
+def add_thread(
+    user_id: int,
+    thread_id: str,
+    agent_id: str,
+    user_agent_id: int = 0,
+    title: str = "New Conversation",
+) -> dict:
+    resp = _SESSION.post(
+        _url(f"/users/{user_id}/threads"),
+        json={
+            "thread_id": thread_id,
+            "agent_id": agent_id,
+            "user_agent_id": user_agent_id,
+            "title": title,
+        },
+        timeout=_TIMEOUT,
+    )
+    _raise(resp)
+    return resp.json()
+
+
+def get_threads(
+    user_id: int,
+    user_agent_id: Optional[int] = None,
+) -> list[dict]:
+    params: dict = {}
+    if user_agent_id:
+        params["user_agent_id"] = user_agent_id
+    resp = _SESSION.get(
+        _url(f"/users/{user_id}/threads"),
+        params=params,
+        timeout=_TIMEOUT,
+    )
+    _raise(resp)
+    return resp.json()
+
+
+def update_thread_title(thread_id: str, title: str, user_id: int = 0) -> None:
+    """``user_id`` is required to build the URL; stored in the caller's scope."""
+    if not user_id:
+        return
+    resp = _SESSION.patch(
+        _url(f"/users/{user_id}/threads/{thread_id}"),
+        json={"title": title},
+        timeout=_TIMEOUT,
+    )
+    _raise(resp)
+
+
+def touch_thread(thread_id: str, user_id: int = 0) -> None:
+    if not user_id:
+        return
+    resp = _SESSION.patch(
+        _url(f"/users/{user_id}/threads/{thread_id}"),
+        json={"touch": True},
+        timeout=_TIMEOUT,
+    )
+    _raise(resp)
+
+
+def delete_thread(thread_id: str, user_id: int) -> None:
+    resp = _SESSION.delete(
+        _url(f"/users/{user_id}/threads/{thread_id}"),
+        timeout=_TIMEOUT,
+    )
+    _raise(resp)
