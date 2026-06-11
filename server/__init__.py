@@ -1,0 +1,1 @@
+"""FastAPI user-service package."""

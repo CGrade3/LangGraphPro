@@ -1,0 +1,103 @@
+# CFD 求解器类型检测规则
+# check_solvers.py 运行时加载此文件驱动匹配逻辑
+# 优先级: solvers 列表顺序即为优先级（从高到低）
+
+solvers:
+
+  - name: OpenFOAM
+    # 强特征：必须全部满足，否则得分为 0
+    required:
+      dirs:
+        - system
+        - constant
+      files:
+        - system/controlDict
+    # 弱特征：满足则加分
+    optional:
+      dirs:
+        - { path: constant/polyMesh, score: 2 }
+      files:
+        - { path: system/fvSchemes,  score: 1 }
+        - { path: system/fvSolution, score: 1 }
+      globs:
+        - { pattern: "[0-9]*/",      score: 2 }   # 时间步目录（0/ 0.001/ 等）
+
+  - name: PiFlow
+    required:
+      dirs:
+        - Grid
+        - Mesh
+        - Model
+        - Simulate
+      files: []
+    optional:
+      dirs:
+        - { path: MotionSimulate,    score: 1 }
+        - { path: Simulate/check,    score: 1 }
+      files: []
+      globs:
+        - { pattern: "Simulate/**/FlowResult*.cgns", score: 1 }
+
+  - name: Fluent
+    required:
+      # 满足任意一个 glob 即视为强特征通过
+      dirs: []
+      files: []
+      any_glob:
+        - "*.cas"
+        - "*.cas.h5"
+        - "*.dat"
+        - "*.dat.h5"
+    optional:
+      dirs: []
+      files: []
+      globs:
+        - { pattern: "*.jou", score: 1 }
+        - { pattern: "*.out", score: 1 }
+        - { pattern: "*.trn", score: 1 }
+
+  - name: TianXing
+    required:
+      dirs: []
+      files:
+        - main.tdy                          # 唯一必要标识，天行多体动力学核心模型文件
+    optional:
+      dirs:
+        - { path: result,  score: 2 }       # 求解输出目录（存在则已完成/正在求解）
+        - { path: restart, score: 1 }       # 断点续算文件目录
+      files:
+        - { path: tdy_template.xml,       score: 1 }  # 关键字格式模板（GUI 导出时生成）
+        - { path: run.bat,                score: 1 }  # 求解启动脚本（调用 ThuDynamics main.tdy）
+        - { path: main_parameter.json,    score: 1 }  # 参数化设计变量文件（GUI 交互用）
+      globs:
+        - { pattern: "*.STL", score: 1 }   # 三维几何外形（由 GRAPHIC STL= 引用决定）
+
+  - name: TianXun
+    required:
+      dirs: []
+      files: []
+      # *.pro/prodat.json 是天巽项目的唯一必要标识
+      any_glob:
+        - "*.pro/prodat.json"
+    optional:
+      dirs: []
+      files: []
+      globs:
+        - { pattern: "*.workspace",          score: 2 }  # 工作区目录
+        - { pattern: "*.workspace/1_output", score: 2 }  # 结果输出目录
+        - { pattern: "*.pro/*.json",          score: 1 }  # 其他项目配置文件
+
+# 未知求解器兜底：按文件扩展名匹配，支持瞬态（同扩展名多文件）
+unknown_fallback:
+  extensions:
+    - .cgns
+    - .cga
+    - .case
+    - .xyz
+    - .x
+    - .plt
+    - .dat
+    - .vtp
+    - .vts
+    - .vtu
+    - .vtm

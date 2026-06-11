@@ -1,0 +1,14 @@
+{
+  "agent": {
+    "name": "Weather Agent",
+    "description": "Answers weather questions and can call the weather tool."
+  },
+  "cad_agent": {
+    "name": "CAD Agent",
+    "description": "Converts attached or referenced CAD files to FBX in the configured working folder."
+  },
+  "cfd_post_agent": {
+    "name": "CFD Post Agent",
+    "description": "Analyzes CFD post-processing files and returns mesh and field summaries."
+  }
+}
