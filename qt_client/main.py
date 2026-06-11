@@ -4,17 +4,27 @@ LangGraph Qt Client — entry point.
 Usage
 -----
     cd qt_client
-    python main.py [--url http://localhost:2024] [--api-url http://localhost:8000]
+    python main.py [--url http://localhost:2024]
+
+The built-in FastAPI user-service is started automatically in a background
+thread (uvicorn) and stopped when the Qt application exits.
+No separate server process is needed.
 """
 
 # ── sys.path MUST be set up before any local imports ────────────────────
 import argparse
+import importlib.util
 import os
 import sys
+import threading
+import time
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
+
+# Absolute path to the bundled server package
+_SERVER_DIR = os.path.normpath(os.path.join(_HERE, "..", "server"))
 # ──────────────────────────────────────────────────────────────────────────────
 
 # ── High-DPI support ─────────────────────────────────────────────────────────
@@ -40,11 +50,15 @@ from PyQt5.QtWidgets import QApplication  # noqa: E402
 _SUPPRESS_PATTERNS = ("DirectWrite", "Fixedsys", "CreateFontFaceFromHDC")
 
 
-def _qt_message_handler(msg_type: QtMsgType, context, message: str) -> None:  # type: ignore[type-arg]
+# type: ignore[type-arg]
+def _qt_message_handler(msg_type: QtMsgType, context, message: str) -> None:
     if any(p in message for p in _SUPPRESS_PATTERNS):
         return  # 静默丢弃
     # 其他消息保留默认行为：Warning / Critical / Fatal 输出到 stderr
-    if msg_type in (QtMsgType.QtWarningMsg, QtMsgType.QtCriticalMsg, QtMsgType.QtFatalMsg):
+    if msg_type in (
+            QtMsgType.QtWarningMsg,
+            QtMsgType.QtCriticalMsg,
+            QtMsgType.QtFatalMsg):
         print(message, file=sys.stderr)
 
 
@@ -221,6 +235,73 @@ def _apply_theme(app: QApplication) -> None:
 
 
 # ──────────────────────────────────────────────
+# Embedded FastAPI user-service
+# ──────────────────────────────────────────────
+
+_uvicorn_server = None  # type: ignore[assignment]
+_EMBEDDED_HOST = "127.0.0.1"
+_EMBEDDED_PORT = 8000
+_EMBEDDED_URL = f"http://{_EMBEDDED_HOST}:{_EMBEDDED_PORT}"
+
+
+def _start_embedded_server() -> None:
+    """Load server/main.py and start uvicorn in a daemon thread."""
+    global _uvicorn_server
+
+    # Make sure server package is importable
+    if _SERVER_DIR not in sys.path:
+        sys.path.insert(0, _SERVER_DIR)
+
+    # Load server/main.py under a private module name so it never
+    # conflicts with *this* main.py (which is already in
+    # sys.modules["__main__"])
+    _mod_name = "server_app"
+    spec = importlib.util.spec_from_file_location(
+        _mod_name, os.path.join(_SERVER_DIR, "main.py")
+    )
+    mod = importlib.util.module_from_spec(spec)   # type: ignore[arg-type]
+    sys.modules[_mod_name] = mod
+    spec.loader.exec_module(mod)                  # type: ignore[union-attr]
+
+    import uvicorn  # imported here so uvicorn is optional at module level
+
+    config = uvicorn.Config(
+        app=mod.app,
+        host=_EMBEDDED_HOST,
+        port=_EMBEDDED_PORT,
+        log_level="warning",
+        access_log=False,
+    )
+    _uvicorn_server = uvicorn.Server(config)
+    threading.Thread(
+        target=_uvicorn_server.run,
+        daemon=True,
+        name="uvicorn").start()
+
+
+def _wait_for_server(timeout: float = 15.0) -> bool:
+    """Poll /health until the server responds 200 or *timeout* seconds pass."""
+    import requests as _req
+
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            r = _req.get(f"{_EMBEDDED_URL}/health", timeout=1)
+            if r.status_code == 200:
+                return True
+        except Exception:
+            pass
+        time.sleep(0.15)
+    return False
+
+
+def _stop_embedded_server() -> None:
+    """Signal uvicorn to exit gracefully."""
+    if _uvicorn_server is not None:
+        _uvicorn_server.should_exit = True
+
+
+# ──────────────────────────────────────────────
 # App loop
 # ──────────────────────────────────────────────
 
@@ -259,16 +340,21 @@ def main() -> None:
         default="http://localhost:2024",
         help="LangGraph server base URL (default: http://localhost:2024)",
     )
-    parser.add_argument(
-        "--api-url",
-        default="http://localhost:8000",
-        dest="api_url",
-        help="User service (FastAPI) base URL (default: http://localhost:8000)",
-    )
     args = parser.parse_args()
 
-    # Configure the HTTP client layer — must happen before LoginWindow opens
-    user_api.configure(args.api_url)
+    # ── Start the embedded FastAPI user-service ──────────────────────────────
+    print("🚀  Starting embedded user-service …", flush=True)
+    _start_embedded_server()
+    if not _wait_for_server():
+        print(
+            "❌  Embedded server failed to start within 15 s — aborting.",
+            file=sys.stderr)
+        sys.exit(1)
+    print("✅  User-service ready.", flush=True)
+    # ────────────────────────────────────────────────────────────────────────
+
+    # Configure the HTTP client layer — always uses the local embedded server
+    user_api.configure(_EMBEDDED_URL)
 
     # ── Must be called BEFORE QApplication() ────────────────────────────────
     # AA_EnableHighDpiScaling  – honour the OS DPI setting automatically
@@ -291,7 +377,13 @@ def main() -> None:
     app.setOrganizationName("LangGraphPro")
     _apply_theme(app)
 
-    run(api_url=args.api_url, langgraph_url=args.url)
+    # Keep the embedded service alive across logout/login cycles. The main
+    # window closing during logout also ends the Qt event loop, so stopping the
+    # service from aboutToQuit would break the next login attempt.
+    try:
+        run(api_url=_EMBEDDED_URL, langgraph_url=args.url)
+    finally:
+        _stop_embedded_server()
     sys.exit(0)
 
 

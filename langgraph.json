@@ -2,7 +2,9 @@
   "$schema": "https://langgra.ph/schema.json",
   "dependencies": ["."],
   "graphs": {
-    "agent": "./src/agent/graph.py:graph"
+    "agent": "./src/agent/graph.py:graph",
+    "cad_agent": "./src/cad_agent/cad_graph.py:graph",
+    "cfd_post_agent": "./src/cfd_post_agent/cfd_post_graph.py:graph"
   },
   "env": ".env",
   "image_distro": "wolfi"

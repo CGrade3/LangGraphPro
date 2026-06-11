@@ -283,7 +283,7 @@ class AgentPickerDialog(QDialog):
     def _populate(self, agents: list[dict]) -> None:
         self._list.clear()
         for ag in agents:
-            name = ag.get("name") or ag.get("assistant_id", "?")
+            name = self._get_name(ag)
             item = QListWidgetItem(f"  🤖  {name}")
             desc = self._get_desc(ag)
             item.setToolTip(desc[:120] if desc else ag.get("assistant_id", ""))
@@ -304,7 +304,7 @@ class AgentPickerDialog(QDialog):
         q = text.strip().lower()
         self._filtered = [
             a for a in self._all_agents
-            if q in (a.get("name") or "").lower()
+            if q in self._get_name(a).lower()
             or q in self._get_desc(a).lower()
             or q in a.get("assistant_id", "").lower()
         ] if q else list(self._all_agents)
@@ -328,7 +328,7 @@ class AgentPickerDialog(QDialog):
 
         ag = self._filtered[row]
         aid = ag.get("assistant_id", "")
-        name = ag.get("name") or aid
+        name = self._get_name(ag)
         desc = self._get_desc(ag)
 
         # Disable controls while the request is in flight
@@ -381,8 +381,23 @@ class AgentPickerDialog(QDialog):
     # ──────────────────────────────────────────────────────────────
 
     @staticmethod
+    def _get_name(ag: dict) -> str:
+        """Pull a human-readable display name from the agent dict."""
+        return str(
+            ag.get("_display_name")
+            or ag.get("name")
+            or ag.get("graph_id")
+            or ag.get("assistant_id")
+            or "?"
+        )
+
+    @staticmethod
     def _get_desc(ag: dict) -> str:
         """Pull a human-readable description from the agent dict."""
+        if ag.get("_display_description"):
+            return str(ag["_display_description"])
+        if ag.get("description"):
+            return str(ag["description"])
         meta = ag.get("metadata") or {}
         for key in ("description", "Description", "desc", "Desc"):
             if meta.get(key):
@@ -392,16 +407,14 @@ class AgentPickerDialog(QDialog):
         for key in ("description", "Description"):
             if cfg_meta.get(key):
                 return str(cfg_meta[key])
-        # Fallback: use graph_id as a hint
-        graph_id = ag.get("graph_id", "")
-        return f"Graph: {graph_id}" if graph_id else ""
+        return ""
 
     # ──────────────────────────────────────────────────────────────
     # HTML rendering
     # ──────────────────────────────────────────────────────────────
 
     def _render(self, ag: dict) -> str:
-        name = _html.escape(ag.get("name") or ag.get("assistant_id", "?"))
+        name = _html.escape(self._get_name(ag))
         aid = _html.escape(ag.get("assistant_id", ""))
         graph = _html.escape(ag.get("graph_id", ""))
         desc = self._get_desc(ag)

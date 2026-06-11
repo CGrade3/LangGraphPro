@@ -15,11 +15,12 @@ You can extend this graph to orchestrate more complex agentic workflows that can
 
 ## Getting Started
 
-1. Install dependencies, along with the [LangGraph CLI](https://langchain-ai.github.io/langgraph/concepts/langgraph_cli/), which will be used to run the server.
+1. Install dependencies with `pip`, along with the [LangGraph CLI](https://langchain-ai.github.io/langgraph/concepts/langgraph_cli/), which will be used to run the server.
 
 ```bash
 cd path/to/your/app
-pip install -e . "langgraph-cli[inmem]"
+pip install -e .
+pip install "langgraph-cli[inmem]"
 ```
 
 2. (Optional) Customize the code and project as needed. Create a `.env` file if you need to use secrets.
@@ -58,4 +59,3 @@ Follow-up requests extend the same thread. You can create an entirely new thread
 For more advanced features and examples, refer to the [LangGraph documentation](https://langchain-ai.github.io/langgraph/). These resources can help you adapt this template for your specific use case and build more sophisticated conversational agents.
 
 LangGraph Studio also integrates with [LangSmith](https://smith.langchain.com/) for more in-depth tracing and collaboration with teammates, allowing you to analyze and optimize your chatbot's performance.
-

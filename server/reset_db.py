@@ -8,10 +8,12 @@
 import sys
 import os
 
-# 把 server/ 目录加到模块搜索路径，确保能找到 database.db
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_PROJECT_ROOT = os.path.dirname(_HERE)
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
 
-from database.db import reset_db
+from server.database.db import reset_db
 
 
 def main() -> None:

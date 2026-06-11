@@ -12,21 +12,24 @@ Or from the project root:
 
 from __future__ import annotations
 
-import sys
 import os
+import sys
 
-# Ensure the server/ directory is on sys.path so routers can import database.db
+# Ensure the project root is on sys.path so package imports resolve both when
+# running from the project root and from the server/ directory.
 _HERE = os.path.dirname(os.path.abspath(__file__))
-if _HERE not in sys.path:
-    sys.path.insert(0, _HERE)
+_PROJECT_ROOT = os.path.dirname(_HERE)
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from database.db import init_db, reset_db
-from routers.auth import router as auth_router
-from routers.agents import router as agents_router
-from routers.threads import router as threads_router
+from server.database.db import init_db, reset_db
+from server.routers.auth import router as auth_router
+from server.routers.agents import router as agents_router
+from server.routers.threads import router as threads_router
+from server.routers.users import router as users_router
 
 # ── Bootstrap ──────────────────────────────────────────────────────────────
 init_db()
@@ -48,6 +51,7 @@ app.add_middleware(
 app.include_router(auth_router)
 app.include_router(agents_router)
 app.include_router(threads_router)
+app.include_router(users_router)
 
 
 @app.get("/health", tags=["health"])

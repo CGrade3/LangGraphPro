@@ -14,6 +14,10 @@ class State(TypedDict, total=False):
     """State for the weather assistant graph."""
 
     changeme: str
+    user_id: int
+    working_folder: str
+    user_service_url: str
+    attached_files: list[str]
     messages: Annotated[list[BaseMessage], add_messages]
 
 
@@ -28,7 +32,14 @@ def call_model(state: State) -> dict:
     response = llm.bind_tools([get_weather]).invoke(
         [system_message, user_message, *existing_messages]
     )
-    return {"messages": [response], "changeme": state.get("changeme", "")}
+    return {
+        "messages": [response],
+        "changeme": state.get("changeme", ""),
+        "user_id": state.get("user_id", 0),
+        "working_folder": state.get("working_folder", ""),
+        "user_service_url": state.get("user_service_url", ""),
+        "attached_files": state.get("attached_files", []),
+    }
 
 
 def should_continue(state: State) -> str:

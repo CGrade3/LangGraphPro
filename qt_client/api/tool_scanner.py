@@ -1,7 +1,7 @@
 """
 tool_scanner.py
 ---------------
-Scans ``src/agent/tools/*.py`` (relative to the project root) and extracts
+Scans known ``tools/*.py`` directories (relative to the project root) and extracts
 @tool-decorated function information using the AST — no imports required,
 so it works even when LangChain / the agent environment is not installed.
 
@@ -30,33 +30,44 @@ import os
 # Public API
 # ─────────────────────────────────────────────────────────────────────────────
 
-def find_tools_dir(project_root: str) -> str | None:
+def find_tools_dirs(project_root: str, graph_id: str | None = None) -> list[str]:
+    """Return existing tools directory candidates under *project_root*."""
+    if graph_id:
+        candidates = [
+            os.path.join(project_root, "src", graph_id, "tools"),
+            os.path.join(project_root, graph_id, "tools"),
+        ]
+    else:
+        candidates = [
+            os.path.join(project_root, "src", "agent", "tools"),
+            os.path.join(project_root, "src", "cad_agent", "tools"),
+            os.path.join(project_root, "agent", "tools"),
+            os.path.join(project_root, "tools"),
+        ]
+    return [c for c in candidates if os.path.isdir(c)]
+
+
+def find_tools_dir(project_root: str, graph_id: str | None = None) -> str | None:
     """Return the first existing tools directory candidate under *project_root*."""
-    candidates = [
-        os.path.join(project_root, "src", "agent", "tools"),
-        os.path.join(project_root, "agent", "tools"),
-        os.path.join(project_root, "tools"),
-    ]
-    for c in candidates:
-        if os.path.isdir(c):
-            return c
-    return None
+    dirs = find_tools_dirs(project_root, graph_id=graph_id)
+    return dirs[0] if dirs else None
 
 
-def scan_tools(project_root: str) -> list[dict]:
+def scan_tools(project_root: str, graph_id: str | None = None) -> list[dict]:
     """
-    Walk ``<project_root>/src/agent/tools/*.py`` and return a list of tool
+    Walk known tool directories and return a list of tool
     info dicts (one per @tool-decorated function found).
     """
-    tools_dir = find_tools_dir(project_root)
-    if tools_dir is None:
+    tools_dirs = find_tools_dirs(project_root, graph_id=graph_id)
+    if not tools_dirs:
         return []
 
     tools: list[dict] = []
-    for py_file in sorted(glob.glob(os.path.join(tools_dir, "*.py"))):
-        if os.path.basename(py_file).startswith("_"):
-            continue          # skip __init__.py, __pycache__, etc.
-        tools.extend(_parse_file(py_file))
+    for tools_dir in tools_dirs:
+        for py_file in sorted(glob.glob(os.path.join(tools_dir, "*.py"))):
+            if os.path.basename(py_file).startswith("_"):
+                continue          # skip __init__.py, __pycache__, etc.
+            tools.extend(_parse_file(py_file))
     return tools
 
 
@@ -128,7 +139,7 @@ def _extract_params(node: ast.FunctionDef, docstring: str) -> list[dict]:
 
     params: list[dict] = []
     for arg in node.args.args:
-        if arg.arg in ("self", "cls"):
+        if arg.arg in ("self", "cls", "state"):
             continue
         type_str = ""
         if arg.annotation:

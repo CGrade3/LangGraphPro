@@ -22,10 +22,20 @@ requires = ["setuptools>=73.0.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["langgraph.templates.agent", "agent", "config"]
+packages = [
+    "langgraph.templates.agent",
+    "agent",
+    "agent.tools",
+    "cad_agent",
+    "cad_agent.tools",
+    "config",
+]
 [tool.setuptools.package-dir]
 "langgraph.templates.agent" = "src/agent"
 "agent" = "src/agent"
+"agent.tools" = "src/agent/tools"
+"cad_agent" = "src/cad_agent"
+"cad_agent.tools" = "src/cad_agent/tools"
 "config" = "src/config"
 
 

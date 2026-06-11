@@ -5,7 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from database.db import add_user_agent, get_user_agents, remove_user_agent
+from server.database.db import add_user_agent, get_user_agents, remove_user_agent
 
 router = APIRouter(prefix="/users/{user_id}/agents", tags=["agents"])
 

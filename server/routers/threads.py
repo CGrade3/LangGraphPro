@@ -7,10 +7,12 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from database.db import (
+from server.database.db import (
     add_thread,
     delete_thread,
+    get_thread_state_snapshot,
     get_threads,
+    save_thread_state_snapshot,
     touch_thread,
     update_thread_title,
 )
@@ -28,6 +30,10 @@ class AddThreadRequest(BaseModel):
 class PatchThreadRequest(BaseModel):
     title: Optional[str] = None
     touch: bool = False
+
+
+class ThreadStateRequest(BaseModel):
+    state: dict
 
 
 @router.get("", summary="List conversations for a user (optionally filtered by slot)")
@@ -60,6 +66,22 @@ def patch_thread(user_id: int, thread_id: str, body: PatchThreadRequest) -> dict
         if t["thread_id"] == thread_id:
             return t
     return {"thread_id": thread_id}
+
+
+@router.get("/{thread_id}/state", summary="Get persisted thread state snapshot")
+def get_thread_state(user_id: int, thread_id: str) -> dict:
+    state = get_thread_state_snapshot(thread_id, user_id)
+    if state is None:
+        raise HTTPException(status_code=404, detail="Thread state not found.")
+    return state
+
+
+@router.put("/{thread_id}/state", summary="Persist thread state snapshot")
+def save_thread_state(user_id: int, thread_id: str, body: ThreadStateRequest) -> dict:
+    row = save_thread_state_snapshot(thread_id, user_id, body.state)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Thread not found.")
+    return {"status": "ok"}
 
 
 @router.delete("/{thread_id}", status_code=204, summary="Delete a conversation record")

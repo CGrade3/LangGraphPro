@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from PyQt5.QtCore import Qt
+import base64
+
+from PyQt5.QtCore import Qt, QSettings
 from PyQt5.QtGui import QFont
 from PyQt5.QtWidgets import (
+    QCheckBox,
     QDialog,
     QFormLayout,
     QHBoxLayout,
@@ -18,17 +21,38 @@ from PyQt5.QtWidgets import (
 
 from api.user_api import login_user, register_user
 
+# QSettings keys
+_ORG = "LangGraphPro"
+_APP = "LangGraphClient"
+_K_REMEMBER = "login/remember"
+_K_USERNAME = "login/username"
+_K_PASSWORD = "login/password"
+
+
+def _encode(s: str) -> str:
+    """Trivial obfuscation so plain-text password isn't stored verbatim."""
+    return base64.b64encode(s.encode()).decode()
+
+
+def _decode(s: str) -> str:
+    try:
+        return base64.b64decode(s.encode()).decode()
+    except Exception:
+        return ""
+
 
 class LoginWindow(QDialog):
     """
     Modal dialog shown at startup.
     Stores the authenticated user dict in self.current_user on success.
+    Remembers username / password across sessions when "Remember me" is checked.
     """
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.current_user: dict | None = None
         self._build_ui()
+        self._load_credentials()
 
     # ──────────────────────────────────────────
     # UI
@@ -36,7 +60,7 @@ class LoginWindow(QDialog):
 
     def _build_ui(self) -> None:
         self.setWindowTitle("LangGraph Client")
-        self.setFixedSize(380, 300)
+        self.setFixedSize(380, 330)
         self.setWindowFlags(
             self.windowFlags() & ~Qt.WindowContextHelpButtonHint
         )
@@ -82,6 +106,22 @@ class LoginWindow(QDialog):
         form.addRow(pw_lbl, self.password_edit)
 
         root.addLayout(form)
+
+        # ── Remember me ────────────────────────────────────────────
+        remember_row = QHBoxLayout()
+        remember_row.setContentsMargins(0, 0, 0, 0)
+        remember_row.addStretch()
+        self.remember_cb = QCheckBox("Remember me")
+        self.remember_cb.setStyleSheet(
+            "QCheckBox { color: #4a6080; font-size: 12px; }"
+            "QCheckBox::indicator { width: 14px; height: 14px; }"
+            "QCheckBox::indicator:unchecked { border: 1px solid #2a3a50; "
+            "  border-radius: 3px; background: #14142a; }"
+            "QCheckBox::indicator:checked  { border: 1px solid #0c5a8e; "
+            "  border-radius: 3px; background: #0c5a8e; }"
+        )
+        remember_row.addWidget(self.remember_cb)
+        root.addLayout(remember_row)
 
         # ── Buttons ────────────────────────────────────────────────
         btn_row = QHBoxLayout()
@@ -136,6 +176,33 @@ class LoginWindow(QDialog):
         self.password_edit.returnPressed.connect(self._on_login)
 
     # ──────────────────────────────────────────
+    # Credential persistence
+    # ──────────────────────────────────────────
+
+    def _load_credentials(self) -> None:
+        s = QSettings(_ORG, _APP)
+        remember = s.value(_K_REMEMBER, False, type=bool)
+        self.remember_cb.setChecked(remember)
+        if remember:
+            self.username_edit.setText(s.value(_K_USERNAME, "", type=str))
+            self.password_edit.setText(
+                _decode(s.value(_K_PASSWORD, "", type=str)))
+            # Move focus to the login button so Enter fires login immediately
+            self.login_btn.setFocus()
+
+    def _save_credentials(self, username: str, password: str) -> None:
+        s = QSettings(_ORG, _APP)
+        s.setValue(_K_REMEMBER, True)
+        s.setValue(_K_USERNAME, username)
+        s.setValue(_K_PASSWORD, _encode(password))
+
+    def _clear_credentials(self) -> None:
+        s = QSettings(_ORG, _APP)
+        s.remove(_K_REMEMBER)
+        s.remove(_K_USERNAME)
+        s.remove(_K_PASSWORD)
+
+    # ──────────────────────────────────────────
     # Slots
     # ──────────────────────────────────────────
 
@@ -157,6 +224,10 @@ class LoginWindow(QDialog):
 
         if user:
             self.current_user = user
+            if self.remember_cb.isChecked():
+                self._save_credentials(username, password)
+            else:
+                self._clear_credentials()
             self.accept()
         else:
             self.status_label.setText("Invalid username or password.")
@@ -183,6 +254,9 @@ class LoginWindow(QDialog):
 
         if user:
             self.current_user = user
+            # Also remember credentials if the checkbox is ticked
+            if self.remember_cb.isChecked():
+                self._save_credentials(username, password)
             QMessageBox.information(
                 self,
                 "Account Created",

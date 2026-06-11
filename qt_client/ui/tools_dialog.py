@@ -284,8 +284,8 @@ class ToolsDialog(QDialog):
             self._detail.setHtml(
                 _HTML_HEAD
                 + "<p class='empty'>No @tool-decorated functions found.<br>"
-                  "Make sure your tools live in<br>"
-                  "<code style='color:#6080a0'>src/agent/tools/*.py</code></p>"
+                  "Make sure the current agent has a matching<br>"
+                  "<code style='color:#6080a0'>src/&lt;graph_id&gt;/tools/*.py</code></p>"
                 + "</body></html>"
             )
 

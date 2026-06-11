@@ -13,20 +13,25 @@ Only genuinely long-running I/O keeps background QThreads:
 from __future__ import annotations
 
 import html as _html
+import json
 import os
+import re
+import shutil
 import threading
 from typing import Optional
 
-from PyQt5.QtCore import QEvent, QObject, Qt, QThread, QTimer, pyqtSignal
-from PyQt5.QtGui import QFont
+from PyQt5.QtCore import QEvent, QObject, Qt, QThread, QTimer, QUrl, pyqtSignal
+from PyQt5.QtGui import QDesktopServices, QFont
 from PyQt5.QtWidgets import (
     QAction,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QSizePolicy,
@@ -48,15 +53,21 @@ from api.tool_scanner import scan_tools
 from api.user_api import (
     add_thread,
     delete_thread,
+    get_base_url,
+    get_user_settings,
+    get_thread_state_snapshot,
     get_threads,
     get_user_agents,
     remove_user_agent,
+    save_thread_state_snapshot,
     touch_thread,
+    update_working_folder,
     update_thread_title,
 )
 from ui.agent_picker_dialog import AgentPickerDialog
 from ui.config_window import ConfigWindow
 from ui.tools_dialog import ToolsDialog
+from ui.viewers import ViewerHost, build_default_viewer_registry
 
 # Project root: two levels up from  qt_client/ui/
 _PROJECT_ROOT = os.path.normpath(
@@ -147,10 +158,11 @@ class HistoryLoader(QObject):
     loaded = pyqtSignal(list)
     error = pyqtSignal(str)
 
-    def __init__(self, client: "LangGraphClient", thread_id: str):
+    def __init__(self, client: "LangGraphClient", thread_id: str, user_id: int):
         super().__init__()
         self._client = client
         self._thread_id = thread_id
+        self._user_id = user_id
         self._cancelled = False
 
     def cancel(self) -> None:
@@ -158,10 +170,19 @@ class HistoryLoader(QObject):
 
     def run(self) -> None:
         try:
-            state = self._client.get_thread_state(self._thread_id)
+            state: dict | None = None
+            try:
+                state = self._client.get_thread_state(self._thread_id)
+            except Exception:
+                state = None
             if self._cancelled:
                 return
-            messages = get_messages_from_state(state)
+            messages = get_messages_from_state(state or {})
+            if not messages:
+                snapshot = get_thread_state_snapshot(self._user_id, self._thread_id) or {}
+                messages = get_messages_from_state(snapshot)
+            if self._cancelled:
+                return
             self.loaded.emit(messages)
         except Exception as exc:
             if not self._cancelled:
@@ -181,12 +202,22 @@ class StreamWorker(QObject):
         thread_id: str,
         assistant_id: str,
         user_input: str,
+        user_id: int,
+        working_folder: str,
+        user_service_url: str,
+        attached_files: list[str],
+        attached_folder: str = "",
     ):
         super().__init__()
         self._client = client
         self._thread_id = thread_id
         self._assistant_id = assistant_id
         self._user_input = user_input
+        self._user_id = user_id
+        self._working_folder = working_folder
+        self._user_service_url = user_service_url
+        self._attached_files = attached_files
+        self._attached_folder = attached_folder
         self._cancelled = False
 
     def cancel(self) -> None:
@@ -195,7 +226,14 @@ class StreamWorker(QObject):
     def run(self) -> None:
         try:
             for event in self._client.run_stream(
-                self._thread_id, self._assistant_id, self._user_input
+                self._thread_id,
+                self._assistant_id,
+                self._user_input,
+                user_id=self._user_id,
+                working_folder=self._working_folder,
+                user_service_url=self._user_service_url,
+                attached_files=self._attached_files,
+                attached_folder=self._attached_folder,
             ):
                 if self._cancelled:
                     break
@@ -236,6 +274,43 @@ def _icon_btn(symbol: str, tooltip: str = "", size: int = 30) -> QPushButton:
         }}
     """)
     return btn
+
+
+class AttachmentTextEdit(QTextEdit):
+    files_dropped = pyqtSignal(list)
+
+    @staticmethod
+    def _file_paths_from_mime(mime_data) -> list[str]:
+        if not mime_data or not mime_data.hasUrls():
+            return []
+        paths: list[str] = []
+        for url in mime_data.urls():
+            if not url.isLocalFile():
+                continue
+            path = os.path.normpath(url.toLocalFile())
+            if os.path.isfile(path) or os.path.isdir(path):
+                paths.append(path)
+        return paths
+
+    def dragEnterEvent(self, event):  # noqa: N802
+        if self._file_paths_from_mime(event.mimeData()):
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event):  # noqa: N802
+        if self._file_paths_from_mime(event.mimeData()):
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
+
+    def dropEvent(self, event):  # noqa: N802
+        paths = self._file_paths_from_mime(event.mimeData())
+        if paths:
+            self.files_dropped.emit(paths)
+            event.acceptProposedAction()
+            return
+        super().dropEvent(event)
 
 
 _SECTION_STYLE = (
@@ -288,15 +363,23 @@ class MainWindow(QMainWindow):
         self._current_agent_id: str = ""       # assistant_id for stream API
         self._current_user_agent_id: int = 0   # user_agents.id (slot) for DB
         self._current_thread_id: str = ""
+        self._working_folder: str = str(self.user.get("working_folder") or "")
 
         self._stream_thread: Optional[QThread] = None
         self._stream_worker: Optional[StreamWorker] = None
         self._agent_thread: Optional[QThread] = None
         self._agent_worker: Optional[AgentLoader] = None
+        self._open_agent_picker_after_refresh: bool = False
         self._history_thread: Optional[QThread] = None
         self._history_worker: Optional[HistoryLoader] = None
 
         self._messages: list[dict] = []
+        self._file_messages: dict[str, dict] = {}
+        self._json_messages: dict[str, str] = {}
+        self._expanded_json_messages: set[str] = set()
+        self._attached_files: list[str] = []
+        self._attached_folder: str = ""
+        self._viewer_registry = build_default_viewer_registry()
         self._streaming: bool = False
         self._cursor_visible: bool = True
 
@@ -306,6 +389,8 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
 
+        # Refresh persisted settings in case the login payload is stale.
+        self._load_user_settings()
         # Load personal agent list synchronously (fast — localhost SQLite)
         self._load_my_agents()
         # Fetch server pool in the background (LangGraph can be slow)
@@ -333,6 +418,9 @@ class MainWindow(QMainWindow):
         llm_act.setShortcut("Ctrl+,")
         llm_act.triggered.connect(self._open_config)
         s_menu.addAction(llm_act)
+        folder_act = QAction("Working Folder...", self)
+        folder_act.triggered.connect(self._choose_working_folder)
+        s_menu.addAction(folder_act)
 
         srv_menu = mb.addMenu("🔌  Server")
         ping_act = QAction("Test Connection", self)
@@ -376,6 +464,13 @@ class MainWindow(QMainWindow):
             "border-top:1px solid #1a1a30; font-size:12px; padding:2px 8px; }"
         )
         self.setStatusBar(self.status_bar)
+        self.working_folder_label = QLabel()
+        self.working_folder_label.setStyleSheet(
+            "color:#607090; font-size:12px; padding:0 8px;"
+            " background:transparent;"
+        )
+        self.status_bar.addPermanentWidget(self.working_folder_label)
+        self._update_working_folder_label()
         self.status_bar.showMessage("Ready")
 
         # Main splitter
@@ -484,7 +579,17 @@ class MainWindow(QMainWindow):
         # Chat display
         self.chat_display = QTextBrowser()
         self.chat_display.setOpenExternalLinks(False)
+        self.chat_display.setOpenLinks(False)
         self.chat_display.setReadOnly(True)
+        self.chat_display.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
+        self.chat_display.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.chat_display.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.chat_display.customContextMenuRequested.connect(
+            self._on_chat_context_menu
+        )
+        self.chat_display.anchorClicked.connect(self._on_chat_anchor_clicked)
+        self.chat_display.setAcceptDrops(True)
+        self.chat_display.installEventFilter(self)
         self.chat_display.setFont(QFont("Segoe UI", 13))
         self.chat_display.setStyleSheet(
             "QTextBrowser { background:#0d0d1e; color:#c8d0e0; border:none; }"
@@ -505,12 +610,13 @@ class MainWindow(QMainWindow):
         input_frame.setStyleSheet(
             "background:#09091a; border-top:1px solid #1a1a30;"
         )
-        input_frame.setMinimumHeight(80)
+        input_frame.setMinimumHeight(118)
         il = QHBoxLayout(input_frame)
         il.setContentsMargins(14, 10, 14, 10)
         il.setSpacing(10)
 
-        self.input_edit = QTextEdit()
+        self.input_edit = AttachmentTextEdit()
+        self.input_edit.files_dropped.connect(self._add_attached_files)
         self.input_edit.setPlaceholderText(
             "Type your message…  (Ctrl+Enter to send)"
         )
@@ -525,8 +631,39 @@ class MainWindow(QMainWindow):
             }
             QTextEdit:focus { border: 1px solid #2a4880; }
         """)
+        self.input_edit.setAcceptDrops(True)
         self.input_edit.installEventFilter(self)
-        il.addWidget(self.input_edit, 1)
+
+        input_col = QVBoxLayout()
+        input_col.setContentsMargins(0, 0, 0, 0)
+        input_col.setSpacing(6)
+
+        self.attachments_bar = QWidget()
+        self.attachments_bar.setStyleSheet(
+            "background:transparent;"
+        )
+        self.attachments_bar.setMaximumHeight(34)
+        self.attachments_layout = QHBoxLayout(self.attachments_bar)
+        self.attachments_layout.setContentsMargins(0, 0, 0, 0)
+        self.attachments_layout.setSpacing(6)
+        self.attachments_bar.hide()
+
+        input_col.addWidget(self.attachments_bar)
+        input_col.addWidget(self.input_edit)
+
+        self.input_tools_layout = QHBoxLayout()
+        self.input_tools_layout.setContentsMargins(0, 0, 0, 0)
+        self.input_tools_layout.setSpacing(6)
+        attach_btn = _icon_btn("📎", "Attach files", size=30)
+        attach_btn.clicked.connect(self._open_file_picker)
+        self.input_tools_layout.addWidget(attach_btn)
+        folder_btn = _icon_btn("📁", "Attach one folder", size=30)
+        folder_btn.clicked.connect(self._open_folder_picker)
+        self.input_tools_layout.addWidget(folder_btn)
+        self.input_tools_layout.addStretch()
+        input_col.addLayout(self.input_tools_layout)
+
+        il.addLayout(input_col, 1)
 
         btn_col = QVBoxLayout()
         btn_col.setSpacing(6)
@@ -568,7 +705,23 @@ class MainWindow(QMainWindow):
         il.addLayout(btn_col)
         rl.addWidget(input_frame)
 
-        splitter.addWidget(right_root)
+        self.viewer_host = ViewerHost(self._viewer_registry)
+        self.viewer_host.hide()
+
+        self.workspace_splitter = QSplitter(Qt.Horizontal)
+        self.workspace_splitter.setChildrenCollapsible(False)
+        self.workspace_splitter.setStyleSheet(
+            "QSplitter::handle { background:#1a1a30; width:2px; }"
+        )
+        self.workspace_splitter.addWidget(right_root)
+        self.workspace_splitter.addWidget(self.viewer_host)
+        self.workspace_splitter.setStretchFactor(0, 3)
+        self.workspace_splitter.setStretchFactor(1, 2)
+        self.workspace_splitter.setSizes([720, 440])
+
+        splitter.addWidget(self.workspace_splitter)
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
         splitter.setSizes([260, 940])
 
     # ──────────────────────────────────────────────────────────────
@@ -576,12 +729,189 @@ class MainWindow(QMainWindow):
     # ──────────────────────────────────────────────────────────────
 
     def eventFilter(self, obj, event):
-        if obj is self.input_edit and event.type() == QEvent.KeyPress:
+        input_edit = getattr(self, "input_edit", None)
+        chat_display = getattr(self, "chat_display", None)
+
+        if obj in (input_edit, chat_display):
+            if event.type() in (QEvent.DragEnter, QEvent.DragMove):
+                if self._file_paths_from_mime(event.mimeData()):
+                    event.acceptProposedAction()
+                    return True
+            if event.type() == QEvent.Drop:
+                paths = self._file_paths_from_mime(event.mimeData())
+                if paths:
+                    self._add_attached_files(paths)
+                    event.acceptProposedAction()
+                    return True
+
+        if obj is input_edit and event.type() == QEvent.KeyPress:
             if (event.key() in (Qt.Key_Return, Qt.Key_Enter)
                     and event.modifiers() & Qt.ControlModifier):
                 self._on_send()
                 return True
         return super().eventFilter(obj, event)
+
+    def _file_paths_from_mime(self, mime_data) -> list[str]:
+        if not mime_data or not mime_data.hasUrls():
+            return []
+
+        paths: list[str] = []
+        for url in mime_data.urls():
+            if not url.isLocalFile():
+                continue
+            path = os.path.normpath(url.toLocalFile())
+            if os.path.isfile(path):
+                paths.append(path)
+        return paths
+
+    def _open_file_picker(self) -> None:
+        start_dir = self._working_folder
+        if not start_dir or not os.path.isdir(start_dir):
+            start_dir = os.path.expanduser("~")
+
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Attach Files",
+            start_dir,
+            "All Files (*)",
+        )
+        if paths:
+            self._add_attached_files(paths)
+
+    def _open_folder_picker(self) -> None:
+        start_dir = self._attached_folder or self._working_folder
+        if not start_dir or not os.path.isdir(start_dir):
+            start_dir = os.path.expanduser("~")
+
+        folder = QFileDialog.getExistingDirectory(
+            self,
+            "Attach Folder",
+            start_dir,
+            QFileDialog.ShowDirsOnly,
+        )
+        if folder:
+            self._set_attached_folder(folder)
+
+    def _set_attached_folder(self, folder: str) -> None:
+        full_path = os.path.normpath(os.path.abspath(folder))
+        if not os.path.isdir(full_path):
+            return
+        self._attached_folder = full_path
+        self._update_attachments_bar()
+        self.status_bar.showMessage("Attached folder.", 3000)
+
+    def _add_attached_files(self, paths: list[str]) -> None:
+        existing = set(self._attached_files)
+        added = 0
+        folder_changed = False
+        for path in paths:
+            full_path = os.path.normpath(os.path.abspath(path))
+            if os.path.isdir(full_path):
+                if self._attached_folder != full_path:
+                    self._set_attached_folder(full_path)
+                    folder_changed = True
+                continue
+            if not os.path.isfile(full_path) or full_path in existing:
+                continue
+            self._attached_files.append(full_path)
+            existing.add(full_path)
+            added += 1
+
+        if added or folder_changed:
+            self._update_attachments_bar()
+            if added and folder_changed:
+                msg = f"Attached folder and {added} file(s)."
+            elif added:
+                msg = f"Attached {added} file(s)."
+            else:
+                msg = "Attached folder."
+            self.status_bar.showMessage(msg, 3000)
+
+    def _clear_attached_files(self) -> None:
+        self._attached_files = []
+        self._update_attachments_bar()
+
+    def _clear_attached_folder(self) -> None:
+        self._attached_folder = ""
+        self._update_attachments_bar()
+
+    def _clear_attachments(self) -> None:
+        self._attached_files = []
+        self._attached_folder = ""
+        self._update_attachments_bar()
+
+    def _remove_attached_file(self, path: str) -> None:
+        self._attached_files = [p for p in self._attached_files if p != path]
+        self._update_attachments_bar()
+
+    def _remove_attached_folder(self) -> None:
+        self._attached_folder = ""
+        self._update_attachments_bar()
+
+    def _clear_layout(self, layout: QHBoxLayout) -> None:
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+    @staticmethod
+    def _short_file_name(path: str, max_len: int = 28) -> str:
+        name = os.path.basename(path) or path
+        if len(name) <= max_len:
+            return name
+        stem, ext = os.path.splitext(name)
+        keep = max(8, max_len - len(ext) - 3)
+        return f"{stem[:keep]}...{ext}"
+
+    def _make_attachment_chip(self, path: str, kind: str = "file") -> QWidget:
+        chip = QWidget()
+        chip.setToolTip(path)
+        chip.setFixedHeight(28)
+        chip.setMaximumWidth(230)
+        chip.setStyleSheet(
+            "QWidget { background:#14142a; border:1px solid #2a3856;"
+            " border-radius:6px; }"
+            "QLabel { background:transparent; border:none; color:#b8cce8;"
+            " font-size:12px; }"
+            "QPushButton { background:transparent; border:none; color:#8090aa;"
+            " font-size:14px; padding:0 4px; }"
+            "QPushButton:hover { color:#ff8080; }"
+        )
+        row = QHBoxLayout(chip)
+        row.setContentsMargins(7, 2, 4, 2)
+        row.setSpacing(5)
+        icon = QLabel("📁" if kind == "folder" else "📄")
+        row.addWidget(icon)
+        name = QLabel(self._short_file_name(path))
+        name.setToolTip(path)
+        row.addWidget(name)
+        remove_btn = QPushButton("×")
+        remove_btn.setFixedSize(18, 18)
+        remove_btn.setToolTip("Remove folder" if kind == "folder" else "Remove file")
+        if kind == "folder":
+            remove_btn.clicked.connect(lambda _checked=False: self._remove_attached_folder())
+        else:
+            remove_btn.clicked.connect(
+                lambda _checked=False, p=path: self._remove_attached_file(p)
+            )
+        row.addWidget(remove_btn)
+        return chip
+
+    def _update_attachments_bar(self) -> None:
+        self._clear_layout(self.attachments_layout)
+        if not self._attached_files and not self._attached_folder:
+            self.attachments_bar.hide()
+            return
+
+        if self._attached_folder:
+            self.attachments_layout.addWidget(
+                self._make_attachment_chip(self._attached_folder, kind="folder")
+            )
+        for path in self._attached_files:
+            self.attachments_layout.addWidget(self._make_attachment_chip(path))
+        self.attachments_layout.addStretch()
+        self.attachments_bar.show()
 
     # ──────────────────────────────────────────────────────────────
     # Personal agent list  (synchronous — fast localhost calls)
@@ -600,7 +930,13 @@ class MainWindow(QMainWindow):
         self.agent_list.clear()
         for row in (rows or []):
             name = row.get("agent_name") or row.get("agent_id", "?")
-            desc = row.get("description", "")
+            desc = str(row.get("description") or "").strip()
+            if not desc:
+                desc = self._agent_pool_description_for(
+                    str(row.get("agent_id") or "")
+                )
+            if desc.startswith("Graph:"):
+                desc = ""
             item = QListWidgetItem(f"  🤖  {name}")
             item.setData(_ROLE_AGENT_ID, row["agent_id"])
             item.setData(_ROLE_ROW_ID, row["id"])
@@ -610,6 +946,19 @@ class MainWindow(QMainWindow):
                 tooltip += f"\n\n{desc[:200]}"
             item.setToolTip(tooltip)
             self.agent_list.addItem(item)
+
+    def _agent_pool_description_for(self, assistant_id: str) -> str:
+        for ag in self._agent_pool:
+            if str(ag.get("assistant_id") or "") != assistant_id:
+                continue
+            desc = str(
+                ag.get("_display_description")
+                or ag.get("description")
+                or ""
+            ).strip()
+            if desc:
+                return desc
+        return ""
 
     def _on_agent_selected(self, current: QListWidgetItem, _prev) -> None:
         if not current:
@@ -636,24 +985,15 @@ class MainWindow(QMainWindow):
     # ──────────────────────────────────────────────────────────────
 
     def _open_agent_picker(self) -> None:
-        if not self._agent_pool:
-            pool_loading = (
-                self._agent_thread is not None
-                and self._agent_thread.isRunning()
+        self._open_agent_picker_after_refresh = True
+        if self._agent_thread and self._agent_thread.isRunning():
+            self.status_bar.showMessage(
+                "Agent pool is refreshing…", 3000
             )
-            if pool_loading:
-                self.status_bar.showMessage(
-                    "⏳  Agent pool is still loading…  Try again in a moment.",
-                    6000,
-                )
-            else:
-                self.status_bar.showMessage(
-                    "⚠  No agents — make sure LangGraph server is running,"
-                    " then click 🔄 to refresh.",
-                    8000,
-                )
-                self._refresh_agent_pool()
+            return
+        self._refresh_agent_pool()
 
+    def _show_agent_picker(self) -> None:
         uid = self.user["id"]
         dlg = AgentPickerDialog(agents=self._agent_pool, user_id=uid, parent=self)
 
@@ -752,11 +1092,16 @@ class MainWindow(QMainWindow):
 
     def _on_pool_loaded(self, agents: list) -> None:
         self._agent_pool = agents
+        self._load_my_agents()
         self.status_bar.showMessage(
             f"Agent pool refreshed — {len(agents)} available.", 4000
         )
+        if self._open_agent_picker_after_refresh:
+            self._open_agent_picker_after_refresh = False
+            self._show_agent_picker()
 
     def _on_pool_error(self, err: str) -> None:
+        self._open_agent_picker_after_refresh = False
         self.status_bar.showMessage(f"Pool refresh error: {err}", 6000)
 
     # ──────────────────────────────────────────────────────────────
@@ -797,7 +1142,13 @@ class MainWindow(QMainWindow):
             )
             return
         try:
-            info = self.client.create_thread()
+            info = self.client.create_thread(
+                metadata={
+                    "user_id": self.user["id"],
+                    "working_folder": self._working_folder,
+                    "user_service_url": get_base_url(),
+                }
+            )
             tid = info.get("thread_id", "")
             if not tid:
                 raise ValueError("Server returned no thread_id.")
@@ -871,7 +1222,7 @@ class MainWindow(QMainWindow):
                            "content": "⏳  Loading conversation…"}]
         self._render_chat()
 
-        worker = HistoryLoader(self.client, thread_id)
+        worker = HistoryLoader(self.client, thread_id, self.user["id"])
         qthread = QThread(self)
         worker.moveToThread(qthread)
         worker.loaded.connect(self._on_history_loaded)
@@ -903,22 +1254,68 @@ class MainWindow(QMainWindow):
     # Send / stream
     # ──────────────────────────────────────────────────────────────
 
+    def _message_with_attachments(
+        self,
+        text: str,
+        attached_files: list[str],
+        attached_folder: str = "",
+    ) -> str:
+        parts: list[str] = []
+        if text:
+            parts.append(text)
+        if attached_folder:
+            parts.append(f"Attached folder:\n- {attached_folder}")
+        if attached_files:
+            file_lines = "\n".join(f"- {path}" for path in attached_files)
+            parts.append(f"Attached files:\n{file_lines}")
+        return "\n\n".join(parts)
+
+    def _snapshot_thread_messages(self) -> list[dict]:
+        snapshot: list[dict] = []
+        for msg in self._messages:
+            role = str(msg.get("role") or "").strip().lower()
+            if role not in {"user", "assistant", "tool"}:
+                continue
+            content = msg.get("content", "")
+            if content is None:
+                content = ""
+            elif not isinstance(content, (str, list, dict)):
+                content = str(content)
+            snapshot.append({"role": role, "content": content})
+        return snapshot
+
+    def _persist_current_thread_snapshot(self) -> None:
+        if not self._current_thread_id:
+            return
+        state = {
+            "messages": self._snapshot_thread_messages(),
+            "user_id": self.user["id"],
+            "working_folder": self._working_folder,
+        }
+        save_thread_state_snapshot(self.user["id"], self._current_thread_id, state)
+
     def _on_send(self) -> None:
         text = self.input_edit.toPlainText().strip()
-        if not text:
+        attached_files = list(self._attached_files)
+        attached_folder = self._attached_folder
+        if not text and not attached_files and not attached_folder:
             return
         if not self._current_agent_id:
             QMessageBox.warning(self, "No Agent", "Please select an agent.")
             return
         if not self._current_thread_id:
-            QMessageBox.warning(
-                self, "No Conversation",
-                "Please create or select a conversation first.",
-            )
-            return
+            self._new_conversation()
+            if not self._current_thread_id:
+                return
 
+        user_payload = self._message_with_attachments(
+            text,
+            attached_files,
+            attached_folder,
+        )
         self.input_edit.clear()
-        self._messages.append({"role": "user", "content": text})
+        self._clear_attachments()
+        self._messages.append({"role": "user", "content": user_payload})
         self._messages.append({"role": "assistant", "content": ""})
         self._streaming = True
         self._cursor_visible = True
@@ -927,7 +1324,15 @@ class MainWindow(QMainWindow):
         self._render_timer.start()
 
         worker = StreamWorker(
-            self.client, self._current_thread_id, self._current_agent_id, text
+            self.client,
+            self._current_thread_id,
+            self._current_agent_id,
+            user_payload,
+            user_id=self.user["id"],
+            working_folder=self._working_folder,
+            user_service_url=get_base_url(),
+            attached_files=attached_files,
+            attached_folder=attached_folder,
         )
         qthread = QThread(self)
         worker.moveToThread(qthread)
@@ -942,7 +1347,8 @@ class MainWindow(QMainWindow):
         # Fire-and-forget: touch + title update in daemon thread
         _tid = self._current_thread_id
         _uid = self.user["id"]
-        _title = " ".join(text.split()[:6])[:50] or "Conversation"
+        _title_src = text or ("Attached folder" if attached_folder else "Attached files")
+        _title = " ".join(_title_src.split()[:6])[:50] or "Conversation"
         threading.Thread(
             target=lambda: (
                 touch_thread(_tid, user_id=_uid),
@@ -972,9 +1378,18 @@ class MainWindow(QMainWindow):
         self._render_chat()
         self._cleanup_stream_thread()
         self._set_busy(False)
+        try:
+            self._persist_current_thread_snapshot()
+        except Exception as exc:
+            self.status_bar.showMessage(
+                f"Warning: Could not persist conversation snapshot: {exc}",
+                5000,
+            )
         self.status_bar.showMessage("Done.", 3000)
         # Refresh conversation list to show updated title
         self._refresh_conversations()
+        if self._current_thread_id:
+            self._load_thread_history(self._current_thread_id)
 
     def _on_stream_error(self, error: str) -> None:
         self._streaming = False
@@ -988,6 +1403,13 @@ class MainWindow(QMainWindow):
         self._render_chat()
         self._cleanup_stream_thread()
         self._set_busy(False)
+        try:
+            self._persist_current_thread_snapshot()
+        except Exception as exc:
+            self.status_bar.showMessage(
+                f"Warning: Could not persist conversation snapshot: {exc}",
+                5000,
+            )
 
     def _cleanup_stream_thread(self) -> None:
         if self._stream_thread:
@@ -1019,21 +1441,50 @@ class MainWindow(QMainWindow):
         ".lbl { font-size:10px; font-weight:bold; letter-spacing:1px;"
         "       margin-bottom:4px; }"
         ".msg { line-height:1.6; word-wrap:break-word; }"
+        ".msg.markdown p { margin:0 0 0.55em 0; }"
+        ".msg.markdown p:last-child { margin-bottom:0; }"
+        ".msg.markdown ul, .msg.markdown ol { margin:0.35em 0 0.35em 1.2em; padding-left:1.1em; }"
+        ".msg.markdown li { margin:0.12em 0; }"
+        ".msg.markdown pre { background:#0a0a14; border:1px solid #24243a;"
+        " border-radius:6px; padding:8px 10px; overflow-x:auto;"
+        " white-space:pre-wrap; word-break:break-word; }"
+        ".msg.markdown code { background:#0a0a14; border:1px solid #24243a;"
+        " border-radius:4px; padding:0 4px; font-family:Consolas,'Courier New',monospace;"
+        " font-size:12px; }"
+        ".msg.markdown a { color:#7ab8ff; text-decoration:none; }"
+        ".msg.markdown a:hover { text-decoration:underline; }"
+        ".msg.markdown blockquote { margin:0.35em 0; padding-left:10px;"
+        " border-left:3px solid #2f5f8f; color:#aab8cc; }"
+        ".msg.markdown h1, .msg.markdown h2, .msg.markdown h3,"
+        ".msg.markdown h4, .msg.markdown h5, .msg.markdown h6 {"
+        " margin:0.15em 0 0.35em 0; line-height:1.2; }"
+        ".msg.markdown table { border-collapse:collapse; width:100%;"
+        " margin:0.45em 0; }"
+        ".msg.markdown th, .msg.markdown td { border:1px solid #2b3854;"
+        " padding:5px 7px; vertical-align:top; }"
+        ".msg.markdown th { background:#18243a; color:#d8e6ff;"
+        " font-weight:600; }"
+        ".msg.markdown td { background:#111a2d; }"
+        ".msg.markdown img { max-width:100%; height:auto;"
+        " border:1px solid #26344d; margin:6px 0; }"
         "</style></head><body>"
     )
 
     def _render_chat(self) -> None:
         sb = self.chat_display.verticalScrollBar()
         at_bottom = sb.value() >= sb.maximum() - 30
+        old_value = sb.value()
 
         parts = [self._HTML_HEAD]
+        self._file_messages = {}
+        self._json_messages = {}
         for i, msg in enumerate(self._messages):
             is_last_streaming = (
                 self._streaming
                 and i == len(self._messages) - 1
                 and msg["role"] == "assistant"
             )
-            parts.append(self._msg_html(msg, is_last_streaming))
+            parts.append(self._msg_html(i, msg, is_last_streaming))
 
         if not self._messages:
             parts.append(
@@ -1047,8 +1498,15 @@ class MainWindow(QMainWindow):
 
         if at_bottom:
             sb.setValue(sb.maximum())
+        else:
+            sb.setValue(min(old_value, sb.maximum()))
 
-    def _msg_html(self, msg: dict, is_streaming: bool = False) -> str:
+    def _msg_html(
+        self,
+        index: int,
+        msg: dict,
+        is_streaming: bool = False,
+    ) -> str:
         role = msg["role"]
         content = msg.get("content", "")
 
@@ -1056,10 +1514,33 @@ class MainWindow(QMainWindow):
             cursor_char = "▌" if self._cursor_visible else " "
             content = content + cursor_char
 
-        esc = _html.escape(content).replace("\n", "<br>")
+        file_messages: list[dict] = []
+        json_content = ""
+        text_content = str(content)
+        if not is_streaming:
+            file_messages, text_content, json_content = self._split_structured_content(
+                content,
+                include_json=(role == "tool"),
+            )
+
+        file_html = "".join(
+            self._file_message_html(f"{index}-{file_index}", file_message)
+            for file_index, file_message in enumerate(file_messages)
+        )
+        json_html = (
+            self._json_message_html(index, json_content)
+            if json_content.strip()
+            else ""
+        )
+        structured_html = file_html + json_html
+        if structured_html and not text_content.strip():
+            return structured_html
+
+        esc = _html.escape(text_content).replace("\n", "<br>")
 
         if role == "user":
             return (
+                structured_html +
                 "<table><tr>"
                 "<td width='20%'></td>"
                 "<td bgcolor='#0e3a60' style='padding:10px 14px;"
@@ -1073,19 +1554,22 @@ class MainWindow(QMainWindow):
         elif role == "assistant":
             bg = "#141428" if not is_streaming else "#111124"
             lbl_color = "#3a9080" if not is_streaming else "#3ab8c8"
+            md = _render_markdown_html(text_content)
             return (
+                structured_html +
                 "<table><tr>"
                 "<td width='6'></td>"
                 f"<td bgcolor='{bg}' style='padding:10px 14px;"
                 " color:#c8d8e8; vertical-align:top;'>"
                 f"<div class='lbl' style='color:{lbl_color};'>ASSISTANT</div>"
-                f"<div class='msg'>{esc}</div>"
+                f"<div class='msg markdown'>{md}</div>"
                 "</td>"
                 "<td width='20%'></td>"
                 "</tr></table>"
             )
         elif role == "tool":
             return (
+                structured_html +
                 "<table><tr>"
                 "<td width='8%'></td>"
                 "<td bgcolor='#140e00' style='padding:6px 12px; color:#c09030;'>"
@@ -1098,8 +1582,412 @@ class MainWindow(QMainWindow):
             )
         else:
             return (
+                structured_html +
                 f"<p style='color:#404058; font-style:italic; font-size:12px;"
                 f" text-align:center; margin:3px 30px;'>{esc}</p>"
+            )
+
+    def _split_file_messages(self, content) -> tuple[list[dict], str]:
+        file_messages, text_content, _json_content = self._split_structured_content(
+            content,
+            include_json=False,
+        )
+        return file_messages, text_content
+
+    def _split_structured_content(
+        self,
+        content,
+        include_json: bool = False,
+    ) -> tuple[list[dict], str, str]:
+        if not isinstance(content, str):
+            return [], str(content), ""
+
+        text = content.strip()
+        if not text:
+            return [], content, ""
+
+        try:
+            payload = json.loads(text)
+        except Exception:
+            return self._split_embedded_structured_content(content, include_json)
+
+        file_messages, text_content, json_content = self._structured_parts_from_payload(
+            payload,
+            include_json,
+        )
+        if file_messages or json_content:
+            return file_messages, text_content, json_content
+        return [], content, ""
+
+    def _split_embedded_structured_content(
+        self,
+        content: str,
+        include_json: bool,
+    ) -> tuple[list[dict], str, str]:
+        decoder = json.JSONDecoder()
+        file_messages: list[dict] = []
+        text_parts: list[str] = []
+        json_parts: list[str] = []
+        pos = 0
+
+        while pos < len(content):
+            start = content.find("{", pos)
+            if start < 0:
+                text_parts.append(content[pos:])
+                break
+            text_parts.append(content[pos:start])
+            try:
+                payload, consumed = decoder.raw_decode(content[start:])
+            except Exception:
+                text_parts.append(content[start:start + 1])
+                pos = start + 1
+                continue
+
+            payload_file_messages, payload_text, payload_json = (
+                self._structured_parts_from_payload(payload, include_json)
+            )
+            if payload_file_messages or payload_json:
+                file_messages.extend(payload_file_messages)
+                if payload_text.strip():
+                    text_parts.append(payload_text)
+                if payload_json.strip():
+                    json_parts.append(payload_json)
+            else:
+                text_parts.append(content[start:start + consumed])
+            pos = start + consumed
+
+        if not file_messages and not json_parts:
+            return [], content, ""
+        return file_messages, "".join(text_parts).strip(), "\n\n".join(json_parts)
+
+    def _structured_parts_from_payload(
+        self,
+        payload,
+        include_json: bool,
+    ) -> tuple[list[dict], str, str]:
+        file_messages, stripped_payload = self._strip_file_messages_from_payload(
+            payload
+        )
+        if include_json:
+            return file_messages, "", self._json_payload_text(stripped_payload)
+        return file_messages, self._text_from_payload(payload), ""
+
+    def _strip_file_messages_from_payload(self, payload) -> tuple[list[dict], object]:
+        file_messages: list[dict] = []
+
+        if isinstance(payload, dict):
+            stripped = {}
+            for key, value in payload.items():
+                if key == "file_message":
+                    file_message = self._normalize_file_message(value)
+                    if file_message:
+                        file_messages.append(file_message)
+                    continue
+                if key == "file_messages":
+                    if isinstance(value, list):
+                        for item in value:
+                            file_message = self._normalize_file_message(item)
+                            if file_message:
+                                file_messages.append(file_message)
+                    continue
+
+                nested_file_messages, stripped_value = (
+                    self._strip_file_messages_from_payload(value)
+                )
+                file_messages.extend(nested_file_messages)
+                stripped[key] = stripped_value
+            return file_messages, stripped
+
+        if isinstance(payload, list):
+            stripped_items = []
+            for item in payload:
+                nested_file_messages, stripped_item = (
+                    self._strip_file_messages_from_payload(item)
+                )
+                file_messages.extend(nested_file_messages)
+                stripped_items.append(stripped_item)
+            return file_messages, stripped_items
+
+        return file_messages, payload
+
+    def _text_from_payload(self, payload) -> str:
+        text_parts: list[str] = []
+
+        if isinstance(payload, dict):
+            for key in ("markdown", "message", "content", "text", "analysis", "summary"):
+                value = payload.get(key)
+                if isinstance(value, str) and value.strip():
+                    text_parts.append(value.strip())
+        elif isinstance(payload, list):
+            for item in payload:
+                item_text = self._text_from_payload(item)
+                if item_text.strip():
+                    text_parts.append(item_text.strip())
+                elif isinstance(item, str) and item.strip():
+                    text_parts.append(item.strip())
+
+        return "\n\n".join(text_parts)
+
+    def _json_payload_text(self, payload) -> str:
+        if payload in ({}, [], None, ""):
+            return ""
+        return json.dumps(payload, ensure_ascii=False, indent=2)
+
+    def _normalize_file_message(self, file_message) -> dict | None:
+        if not isinstance(file_message, dict):
+            return None
+
+        file_type = file_message.get("file_type")
+        if not isinstance(file_type, str) or not file_type.strip():
+            return None
+
+        file_names: list[str] = []
+        raw_file_names = file_message.get("file_names")
+        if isinstance(raw_file_names, list):
+            for item in raw_file_names:
+                if isinstance(item, str) and item.strip():
+                    file_name = item.strip()
+                    if file_name not in file_names:
+                        file_names.append(file_name)
+
+        file_name = file_message.get("file_name")
+        if isinstance(file_name, str) and file_name.strip():
+            file_name = file_name.strip()
+            if file_name not in file_names:
+                file_names.insert(0, file_name)
+
+        if not file_names:
+            return None
+
+        normalized = {
+            "file_name": file_names[0],
+            "file_type": file_type.strip(),
+        }
+        if len(file_names) > 1:
+            normalized["file_names"] = file_names
+        return normalized
+
+    def _extract_file_message(self, content) -> dict | None:
+        if not isinstance(content, str):
+            return None
+
+        text = content.strip()
+        if not text:
+            return None
+
+        try:
+            payload = json.loads(text)
+        except Exception:
+            return None
+        if not isinstance(payload, dict):
+            return None
+
+        return self._normalize_file_message(payload.get("file_message"))
+
+    def _file_message_html(self, index: int | str, file_message: dict) -> str:
+        file_id = f"file-{index}"
+        self._file_messages[file_id] = file_message
+
+        file_names: list[str] = []
+        raw_file_names = file_message.get("file_names")
+        if isinstance(raw_file_names, list):
+            for item in raw_file_names:
+                if isinstance(item, str) and item.strip():
+                    file_name = item.strip()
+                    if file_name not in file_names:
+                        file_names.append(file_name)
+
+        file_name = str(file_message.get("file_name") or "")
+        if file_name and file_name not in file_names:
+            file_names.insert(0, file_name)
+
+        file_type = file_message["file_type"].upper()
+        primary_name = file_names[0] if file_names else file_name
+        display_name = os.path.basename(primary_name) or primary_name
+        if len(file_names) > 1:
+            display_name = f"{display_name} (+{len(file_names) - 1})"
+        esc_type = _html.escape(file_type)
+        esc_name = _html.escape(display_name)
+        esc_path = _html.escape(file_names[0] if file_names else file_name)
+        if len(file_names) > 1:
+            esc_path += f"<br>{_html.escape(f'+{len(file_names) - 1} more files')}"
+        href = f"filemsg:{file_id}"
+
+        return (
+            "<table><tr>"
+            "<td width='8%'></td>"
+            "<td bgcolor='#102820' style='padding:10px 14px;"
+            " color:#cceee0; vertical-align:top; border:1px solid #245840;'>"
+            f"<a href='{href}' style='text-decoration:none; color:#cceee0;'>"
+            f"<div class='lbl' style='color:#4bc08a;'>FILE ? {esc_type}</div>"
+            f"<div class='msg' style='font-size:13px; color:#d8fff0;'>{esc_name}</div>"
+            f"<div class='msg' style='font-size:11px; color:#78a890;'>{esc_path}</div>"
+            "</a>"
+            "</td>"
+            "<td width='8%'></td>"
+            "</tr></table>"
+        )
+
+    def _json_message_html(self, index: int | str, json_content: str) -> str:
+        json_id = f"json-{index}"
+        self._json_messages[json_id] = json_content
+
+        expanded = json_id in self._expanded_json_messages
+        href = f"jsonmsg:{json_id}"
+        label = "[-] TOOL JSON" if expanded else "[+] TOOL JSON"
+        esc_label = _html.escape(label)
+        esc_json = _html.escape(json_content)
+        if expanded:
+            body = (
+                "<pre style='margin:8px 0 0 0; white-space:pre-wrap;"
+                " word-break:break-word; font-family:Consolas,\"Courier New\",monospace;"
+                " font-size:12px; line-height:1.45; color:#d8e4ff;'>"
+                f"{esc_json}</pre>"
+            )
+        else:
+            compact = " ".join(json_content.split())
+            if len(compact) > 180:
+                compact = compact[:177] + "..."
+            body = (
+                "<div class='msg' style='font-size:12px; color:#8fa0c0;"
+                " margin-top:4px;'>"
+                f"{_html.escape(compact)}</div>"
+            )
+
+        return (
+            "<table><tr>"
+            "<td width='8%'></td>"
+            "<td bgcolor='#101828' style='padding:10px 14px;"
+            " color:#d8e4ff; vertical-align:top; border:1px solid #273a58;'>"
+            f"<a href='{href}' style='text-decoration:none; color:#85b7ff;'>"
+            f"<div class='lbl' style='color:#85b7ff;'>{esc_label}</div>"
+            "</a>"
+            f"{body}"
+            "</td>"
+            "<td width='8%'></td>"
+            "</tr></table>"
+        )
+
+    def _file_message_from_url(self, url: str) -> dict | None:
+        if not url.startswith("filemsg:"):
+            return None
+        file_id = url.split(":", 1)[1]
+        return self._file_messages.get(file_id)
+
+    def _toggle_json_message_from_url(self, url: str) -> bool:
+        if not url.startswith("jsonmsg:"):
+            return False
+        json_id = url.split(":", 1)[1]
+        if json_id not in self._json_messages:
+            return False
+        if json_id in self._expanded_json_messages:
+            self._expanded_json_messages.remove(json_id)
+        else:
+            self._expanded_json_messages.add(json_id)
+        self._render_chat()
+        return True
+
+    def _on_chat_anchor_clicked(self, url: QUrl) -> None:
+        href = url.toString()
+        if self._toggle_json_message_from_url(href):
+            return
+
+        file_message = self._file_message_from_url(href)
+        if file_message:
+            self._view_file_message(file_message)
+            return
+        if url.isValid() and not url.isEmpty():
+            QDesktopServices.openUrl(url)
+
+    def _on_chat_context_menu(self, pos) -> None:
+        href = self.chat_display.anchorAt(pos)
+        file_message = self._file_message_from_url(href)
+        if not file_message:
+            menu = self.chat_display.createStandardContextMenu()
+            menu.exec_(self.chat_display.mapToGlobal(pos))
+            return
+
+        menu = QMenu(self)
+        view_act = menu.addAction("View")
+        save_act = menu.addAction("Save As...")
+        chosen = menu.exec_(self.chat_display.mapToGlobal(pos))
+        if chosen == view_act:
+            self._view_file_message(file_message)
+        elif chosen == save_act:
+            self._save_file_message_as(file_message)
+
+    def _view_file_message(self, file_message: dict) -> None:
+        file_name = file_message["file_name"]
+        if not os.path.isfile(file_name):
+            QMessageBox.warning(
+                self,
+                "File",
+                f"File does not exist:\n{file_name}",
+            )
+            return
+
+        viewer_host = getattr(self, "viewer_host", None)
+        if viewer_host is not None and viewer_host.has_viewer_for(file_message):
+            try:
+                viewer_host.open_file_message(file_message)
+                self._ensure_viewer_visible()
+                self.status_bar.showMessage(
+                    f"Viewing {os.path.basename(file_name) or file_name}",
+                    3000,
+                )
+            except Exception as exc:
+                QMessageBox.critical(
+                    self,
+                    "View File",
+                    f"Could not open viewer:\n{exc}",
+                )
+            return
+
+        QDesktopServices.openUrl(QUrl.fromLocalFile(file_name))
+
+    def _ensure_viewer_visible(self) -> None:
+        viewer_host = getattr(self, "viewer_host", None)
+        workspace_splitter = getattr(self, "workspace_splitter", None)
+        if viewer_host is None or workspace_splitter is None:
+            return
+
+        viewer_host.show()
+        sizes = workspace_splitter.sizes()
+        total = sum(sizes) or workspace_splitter.width()
+        if len(sizes) >= 2 and sizes[1] < 260:
+            viewer_width = min(520, max(360, total // 3))
+            workspace_splitter.setSizes([max(360, total - viewer_width), viewer_width])
+
+    def _save_file_message_as(self, file_message: dict) -> None:
+        src = file_message["file_name"]
+        if not os.path.isfile(src):
+            QMessageBox.warning(
+                self,
+                "File",
+                f"File does not exist:\n{src}",
+            )
+            return
+
+        suffix = file_message["file_type"].lower().lstrip(".") or "file"
+        default_name = os.path.basename(src) or f"download.{suffix}"
+        default_path = os.path.join(os.path.expanduser("~"), default_name)
+        target, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save As",
+            default_path,
+            f"{file_message['file_type']} Files (*.{suffix});;All Files (*)",
+        )
+        if not target:
+            return
+
+        try:
+            shutil.copyfile(src, target)
+            self.status_bar.showMessage(f"Saved file to {target}", 4000)
+        except Exception as exc:
+            QMessageBox.critical(
+                self,
+                "Save As",
+                f"Could not save file:\n{exc}",
             )
 
     # ──────────────────────────────────────────────────────────────
@@ -1120,12 +2008,104 @@ class MainWindow(QMainWindow):
     # Menu / toolbar actions
     # ──────────────────────────────────────────────────────────────
 
+    def _load_user_settings(self) -> None:
+        try:
+            settings = get_user_settings(self.user["id"])
+            self.user.update(settings)
+            self._set_working_folder(settings.get("working_folder", ""))
+        except Exception as exc:
+            self.status_bar.showMessage(
+                f"Error loading user settings: {exc}", 5000
+            )
+
+    def _set_working_folder(self, folder: str) -> None:
+        self._working_folder = os.path.normpath(folder) if folder else ""
+        self.user["working_folder"] = self._working_folder
+        self._update_working_folder_label()
+
+    def _update_working_folder_label(self) -> None:
+        folder = self._working_folder
+        if not folder:
+            self.working_folder_label.setText("Work folder: not set")
+            self.working_folder_label.setToolTip("No working folder configured")
+            return
+
+        display = folder
+        if len(display) > 70:
+            display = "..." + display[-67:]
+        self.working_folder_label.setText(f"Work folder: {display}")
+        self.working_folder_label.setToolTip(folder)
+
+    def _choose_working_folder(self) -> None:
+        start_dir = self._working_folder
+        if not start_dir or not os.path.isdir(start_dir):
+            start_dir = os.path.expanduser("~")
+
+        folder = QFileDialog.getExistingDirectory(
+            self,
+            "Select Working Folder",
+            start_dir,
+            QFileDialog.ShowDirsOnly,
+        )
+        if not folder:
+            return
+
+        folder = os.path.normpath(folder)
+        try:
+            settings = update_working_folder(self.user["id"], folder)
+            self.user.update(settings)
+            self._set_working_folder(settings.get("working_folder", folder))
+            self.status_bar.showMessage("Working folder saved.", 4000)
+        except Exception as exc:
+            QMessageBox.critical(
+                self,
+                "Working Folder",
+                f"Could not save the working folder:\n{exc}",
+            )
+
     def _open_tools(self) -> None:
-        tools = scan_tools(_PROJECT_ROOT)
-        agent_name = ""
-        cur = self.agent_list.currentItem()
-        if cur and cur.data(_ROLE_AGENT_ID):
-            agent_name = cur.text().strip().lstrip("🤖").strip()
+        assistant_id = self._current_agent_id
+        if not assistant_id:
+            QMessageBox.information(
+                self,
+                "No Agent Selected",
+                "Please select an agent first.",
+            )
+            return
+
+        try:
+            assistant = self.client.get_assistant(assistant_id)
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                "Tools",
+                f"Could not resolve the current agent:\n{exc}",
+            )
+            return
+
+        graph_id = str(assistant.get("graph_id") or "").strip()
+        if not graph_id:
+            QMessageBox.warning(
+                self,
+                "Tools",
+                "This agent has no graph_id, so tool lookup cannot be narrowed.",
+            )
+            return
+
+        tools = scan_tools(_PROJECT_ROOT, graph_id=graph_id)
+        if not tools:
+            QMessageBox.information(
+                self,
+                "Tools",
+                f"No tools were found for graph '{graph_id}'.",
+            )
+            return
+
+        agent_name = str(
+            assistant.get("name")
+            or assistant.get("graph_id")
+            or assistant_id
+        ).strip()
         ToolsDialog(tools=tools, agent_name=agent_name, parent=self).exec_()
 
     def _open_config(self) -> None:
@@ -1175,3 +2155,252 @@ class MainWindow(QMainWindow):
             self._agent_thread.quit()
             self._agent_thread.wait(1000)
         super().closeEvent(event)
+
+
+_MD_INLINE_CODE_RE = re.compile(r"`([^`]+)`")
+_MD_URL_PATTERN = r"(<[^>]+>|&lt;.*?&gt;|[^)\s]+)"
+_MD_IMAGE_RE = re.compile(rf'!\[([^\]]*)\]\({_MD_URL_PATTERN}(?:\s+"[^"]*")?\)')
+_MD_LINK_RE = re.compile(rf'(?<!!)\[([^\]]+)\]\({_MD_URL_PATTERN}(?:\s+"[^"]*")?\)')
+_MD_BOLD_RE = re.compile(r'(\*\*|__)(.+?)\1')
+_MD_ITALIC_STAR_RE = re.compile(r'(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)')
+_MD_ITALIC_UNDERSCORE_RE = re.compile(r'(?<!_)_(?!\s)(.+?)(?<!\s)_(?!_)')
+
+
+def _clean_markdown_url(raw_url: str) -> str:
+    url = _html.unescape(raw_url.strip())
+    if url.startswith("<") and url.endswith(">"):
+        url = url[1:-1].strip()
+    if os.path.isabs(url):
+        return QUrl.fromLocalFile(os.path.normpath(url)).toString()
+    return url
+
+
+def _split_markdown_table_row(line: str) -> list[str]:
+    row = line.strip()
+    if row.startswith("|"):
+        row = row[1:]
+    if row.endswith("|"):
+        row = row[:-1]
+    return [cell.strip() for cell in row.split("|")]
+
+
+def _is_markdown_table_separator(line: str) -> bool:
+    cells = _split_markdown_table_row(line)
+    if not cells:
+        return False
+    for cell in cells:
+        marker = cell.replace(" ", "")
+        if not re.match(r"^:?-{3,}:?$", marker):
+            return False
+    return True
+
+
+def _markdown_table_alignments(separator_line: str) -> list[str]:
+    alignments: list[str] = []
+    for cell in _split_markdown_table_row(separator_line):
+        marker = cell.replace(" ", "")
+        if marker.startswith(":") and marker.endswith(":"):
+            alignments.append("center")
+        elif marker.endswith(":"):
+            alignments.append("right")
+        else:
+            alignments.append("left")
+    return alignments
+
+
+def _render_markdown_table(
+    headers: list[str],
+    alignments: list[str],
+    rows: list[list[str]],
+) -> str:
+    def cell_style(index: int, header: bool = False) -> str:
+        align = alignments[index] if index < len(alignments) else "left"
+        background = "#18243a" if header else "#111a2d"
+        color = "#d8e6ff" if header else "#c8d8e8"
+        weight = " font-weight:600;" if header else ""
+        return (
+            "border:1px solid #2b3854; padding:5px 7px; vertical-align:top;"
+            f" text-align:{align}; background:{background}; color:{color};{weight}"
+        )
+
+    column_count = max([len(headers), *(len(row) for row in rows)] or [0])
+    if column_count <= 0:
+        return ""
+
+    padded_headers = headers + [""] * (column_count - len(headers))
+    html = [
+        "<table style='border-collapse:collapse; width:100%; margin:0.45em 0;'>",
+        "<thead><tr>",
+    ]
+    for index, header in enumerate(padded_headers):
+        html.append(
+            f"<th style='{cell_style(index, True)}'>"
+            f"{_render_markdown_inline(header)}</th>"
+        )
+    html.append("</tr></thead><tbody>")
+    for row in rows:
+        padded_row = row + [""] * (column_count - len(row))
+        html.append("<tr>")
+        for index, cell in enumerate(padded_row):
+            html.append(
+                f"<td style='{cell_style(index)}'>"
+                f"{_render_markdown_inline(cell)}</td>"
+            )
+        html.append("</tr>")
+    html.append("</tbody></table>")
+    return "".join(html)
+
+
+def _render_markdown_inline(text: str) -> str:
+    if not text:
+        return ""
+
+    code_spans: list[str] = []
+
+    def _stash_code(match: re.Match) -> str:
+        code_spans.append(_html.escape(match.group(1)))
+        return f"@@CODE{len(code_spans) - 1}@@"
+
+    rendered = _MD_INLINE_CODE_RE.sub(_stash_code, text)
+    rendered = _html.escape(rendered)
+    rendered = _MD_IMAGE_RE.sub(
+        lambda m: (
+            f'<img src="{_html.escape(_clean_markdown_url(m.group(2)), quote=True)}" '
+            f'alt="{_html.escape(m.group(1), quote=True)}" />'
+        ),
+        rendered,
+    )
+    rendered = _MD_LINK_RE.sub(
+        lambda m: (
+            f'<a href="{_html.escape(_clean_markdown_url(m.group(2)), quote=True)}">'
+            f"{m.group(1)}</a>"
+        ),
+        rendered,
+    )
+    rendered = _MD_BOLD_RE.sub(r"<strong>\2</strong>", rendered)
+    rendered = _MD_ITALIC_STAR_RE.sub(r"<em>\1</em>", rendered)
+    rendered = _MD_ITALIC_UNDERSCORE_RE.sub(r"<em>\1</em>", rendered)
+
+    for idx, code in enumerate(code_spans):
+        rendered = rendered.replace(f"@@CODE{idx}@@", f"<code>{code}</code>")
+    return rendered
+
+
+def _render_markdown_html(text: str) -> str:
+    if not isinstance(text, str):
+        text = str(text or "")
+
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    html_parts: list[str] = []
+    paragraph_lines: list[str] = []
+    list_type: str | None = None
+    list_items: list[str] = []
+    in_code = False
+    code_lines: list[str] = []
+
+    def flush_paragraph() -> None:
+        nonlocal paragraph_lines
+        if not paragraph_lines:
+            return
+        body = "<br>".join(_render_markdown_inline(line) for line in paragraph_lines)
+        html_parts.append(f"<p>{body}</p>")
+        paragraph_lines = []
+
+    def flush_list() -> None:
+        nonlocal list_type, list_items
+        if not list_type or not list_items:
+            list_type = None
+            list_items = []
+            return
+        html_parts.append(
+            f"<{list_type}>"
+            + "".join(f"<li>{item}</li>" for item in list_items)
+            + f"</{list_type}>"
+        )
+        list_type = None
+        list_items = []
+
+    i = 0
+    while i < len(lines):
+        raw_line = lines[i]
+        i += 1
+        line = raw_line.rstrip()
+        stripped = line.strip()
+
+        if in_code:
+            if stripped.startswith("```"):
+                html_parts.append(
+                    "<pre><code>"
+                    + _html.escape("\n".join(code_lines))
+                    + "</code></pre>"
+                )
+                in_code = False
+                code_lines = []
+            else:
+                code_lines.append(raw_line)
+            continue
+
+        if stripped.startswith("```"):
+            flush_paragraph()
+            flush_list()
+            in_code = True
+            code_lines = []
+            continue
+
+        if not stripped:
+            flush_paragraph()
+            flush_list()
+            continue
+
+        heading = re.match(r"^(#{1,6})\s+(.*)$", stripped)
+        if heading:
+            flush_paragraph()
+            flush_list()
+            level = len(heading.group(1))
+            html_parts.append(
+                f"<h{level}>{_render_markdown_inline(heading.group(2))}</h{level}>"
+            )
+            continue
+
+        next_line = lines[i].strip() if i < len(lines) else ""
+        if "|" in stripped and _is_markdown_table_separator(next_line):
+            flush_paragraph()
+            flush_list()
+            headers = _split_markdown_table_row(stripped)
+            alignments = _markdown_table_alignments(next_line)
+            i += 1
+            rows: list[list[str]] = []
+            while i < len(lines):
+                candidate = lines[i].strip()
+                if not candidate or "|" not in candidate:
+                    break
+                if _is_markdown_table_separator(candidate):
+                    break
+                rows.append(_split_markdown_table_row(candidate))
+                i += 1
+            html_parts.append(_render_markdown_table(headers, alignments, rows))
+            continue
+
+        unordered = re.match(r"^\s*[-*+]\s+(.*)$", raw_line)
+        ordered = re.match(r"^\s*\d+\.\s+(.*)$", raw_line)
+        if unordered or ordered:
+            flush_paragraph()
+            item_html = _render_markdown_inline((unordered or ordered).group(1))
+            current_type = "ul" if unordered else "ol"
+            if list_type and list_type != current_type:
+                flush_list()
+            list_type = current_type
+            list_items.append(item_html)
+            continue
+
+        flush_list()
+        paragraph_lines.append(stripped)
+
+    if in_code:
+        html_parts.append(
+            "<pre><code>" + _html.escape("\n".join(code_lines)) + "</code></pre>"
+        )
+
+    flush_paragraph()
+    flush_list()
+    return "".join(html_parts)

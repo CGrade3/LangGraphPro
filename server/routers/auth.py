@@ -5,7 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from database.db import login_user, register_user
+from server.database.db import login_user, register_user
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 

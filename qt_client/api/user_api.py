@@ -36,6 +36,11 @@ def configure(base_url: str) -> None:
     _BASE_URL = base_url.rstrip("/")
 
 
+def get_base_url() -> str:
+    """Return the configured user-service base URL."""
+    return _BASE_URL
+
+
 def _url(path: str) -> str:
     return f"{_BASE_URL}{path}"
 
@@ -119,6 +124,27 @@ def remove_user_agent(row_id: int, user_id: int) -> None:
     _raise(resp)
 
 
+# ── User settings ──────────────────────────────────────────────────────────
+
+def get_user_settings(user_id: int) -> dict:
+    resp = _SESSION.get(
+        _url(f"/users/{user_id}/settings"),
+        timeout=_TIMEOUT,
+    )
+    _raise(resp)
+    return resp.json()
+
+
+def update_working_folder(user_id: int, working_folder: str) -> dict:
+    resp = _SESSION.patch(
+        _url(f"/users/{user_id}/settings"),
+        json={"working_folder": working_folder},
+        timeout=_TIMEOUT,
+    )
+    _raise(resp)
+    return resp.json()
+
+
 # ── Threads ────────────────────────────────────────────────────────────────
 
 def add_thread(
@@ -176,6 +202,26 @@ def touch_thread(thread_id: str, user_id: int = 0) -> None:
     resp = _SESSION.patch(
         _url(f"/users/{user_id}/threads/{thread_id}"),
         json={"touch": True},
+        timeout=_TIMEOUT,
+    )
+    _raise(resp)
+
+
+def get_thread_state_snapshot(user_id: int, thread_id: str) -> dict | None:
+    resp = _SESSION.get(
+        _url(f"/users/{user_id}/threads/{thread_id}/state"),
+        timeout=_TIMEOUT,
+    )
+    if resp.status_code == 404:
+        return None
+    _raise(resp)
+    return resp.json()
+
+
+def save_thread_state_snapshot(user_id: int, thread_id: str, state: dict) -> None:
+    resp = _SESSION.put(
+        _url(f"/users/{user_id}/threads/{thread_id}/state"),
+        json={"state": state},
         timeout=_TIMEOUT,
     )
     _raise(resp)
