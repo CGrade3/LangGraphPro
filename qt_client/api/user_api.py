@@ -196,6 +196,19 @@ def update_thread_title(thread_id: str, title: str, user_id: int = 0) -> None:
     _raise(resp)
 
 
+def update_thread_id(thread_id: str, new_thread_id: str, user_id: int = 0) -> dict:
+    """Replace the mapped LangGraph thread id for an existing conversation."""
+    if not user_id:
+        raise RuntimeError("user_id is required.")
+    resp = _SESSION.patch(
+        _url(f"/users/{user_id}/threads/{thread_id}"),
+        json={"new_thread_id": new_thread_id},
+        timeout=_TIMEOUT,
+    )
+    _raise(resp)
+    return resp.json()
+
+
 def touch_thread(thread_id: str, user_id: int = 0) -> None:
     if not user_id:
         return

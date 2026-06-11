@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import html as _html
 import json
+import logging
 import os
 import re
 import shutil
@@ -21,7 +22,7 @@ import threading
 from typing import Optional
 
 from PyQt5.QtCore import QEvent, QObject, Qt, QThread, QTimer, QUrl, pyqtSignal
-from PyQt5.QtGui import QDesktopServices, QFont
+from PyQt5.QtGui import QDesktopServices, QFont, QFontMetrics
 from PyQt5.QtWidgets import (
     QAction,
     QFileDialog,
@@ -61,6 +62,7 @@ from api.user_api import (
     remove_user_agent,
     save_thread_state_snapshot,
     touch_thread,
+    update_thread_id,
     update_working_folder,
     update_thread_title,
 )
@@ -87,6 +89,7 @@ class ThinkingSpinner(QWidget):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.setFixedHeight(38)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.setStyleSheet(
             "background: #10101e; border-top: 1px solid #1e1e32;"
         )
@@ -98,11 +101,16 @@ class ThinkingSpinner(QWidget):
         self._frame_lbl = QLabel(self._FRAMES[0])
         f = QFont("Segoe UI", 18)
         self._frame_lbl.setFont(f)
+        metrics = QFontMetrics(f)
+        frame_width = max(metrics.horizontalAdvance(frame) for frame in self._FRAMES) + 6
+        self._frame_lbl.setFixedWidth(frame_width)
+        self._frame_lbl.setAlignment(Qt.AlignCenter)
         self._frame_lbl.setStyleSheet(
             "color: #4fc3f7; background: transparent;")
         layout.addWidget(self._frame_lbl)
 
         self._text_lbl = QLabel("Agent is thinking…")
+        self._text_lbl.setMinimumWidth(self._text_lbl.sizeHint().width())
         self._text_lbl.setStyleSheet(
             "color: #607090; font-style: italic; font-size: 13px;"
             " background: transparent;"
@@ -155,7 +163,7 @@ class AgentLoader(QObject):
 class HistoryLoader(QObject):
     """Loads thread state (message history) in a background thread."""
 
-    loaded = pyqtSignal(list)
+    loaded = pyqtSignal(list, str)
     error = pyqtSignal(str)
 
     def __init__(self, client: "LangGraphClient", thread_id: str, user_id: int):
@@ -170,20 +178,32 @@ class HistoryLoader(QObject):
 
     def run(self) -> None:
         try:
-            state: dict | None = None
+            state_messages: list[dict] = []
+            snapshot_messages: list[dict] = []
+            state_error: Exception | None = None
             try:
                 state = self._client.get_thread_state(self._thread_id)
-            except Exception:
-                state = None
+                state_messages = get_messages_from_state(state or {})
+            except Exception as exc:
+                state_error = exc
             if self._cancelled:
                 return
-            messages = get_messages_from_state(state or {})
-            if not messages:
-                snapshot = get_thread_state_snapshot(self._user_id, self._thread_id) or {}
-                messages = get_messages_from_state(snapshot)
+            snapshot = get_thread_state_snapshot(self._user_id, self._thread_id) or {}
+            snapshot_messages = get_messages_from_state(snapshot)
             if self._cancelled:
                 return
-            self.loaded.emit(messages)
+            if len(snapshot_messages) > len(state_messages):
+                self.loaded.emit(snapshot_messages, "snapshot")
+                return
+            if state_messages:
+                self.loaded.emit(state_messages, "langgraph")
+                return
+            if snapshot_messages:
+                self.loaded.emit(snapshot_messages, "snapshot")
+                return
+            if state_error is not None:
+                raise state_error
+            self.loaded.emit([], "empty")
         except Exception as exc:
             if not self._cancelled:
                 self.error.emit(str(exc))
@@ -207,6 +227,7 @@ class StreamWorker(QObject):
         user_service_url: str,
         attached_files: list[str],
         attached_folder: str = "",
+        history_messages: list[dict] | None = None,
     ):
         super().__init__()
         self._client = client
@@ -218,6 +239,7 @@ class StreamWorker(QObject):
         self._user_service_url = user_service_url
         self._attached_files = attached_files
         self._attached_folder = attached_folder
+        self._history_messages = history_messages
         self._cancelled = False
 
     def cancel(self) -> None:
@@ -234,6 +256,7 @@ class StreamWorker(QObject):
                 user_service_url=self._user_service_url,
                 attached_files=self._attached_files,
                 attached_folder=self._attached_folder,
+                messages=self._history_messages,
             ):
                 if self._cancelled:
                     break
@@ -242,6 +265,11 @@ class StreamWorker(QObject):
                     self.token_received.emit(token)
             self.run_finished.emit()
         except Exception as exc:
+            logging.getLogger("qt_client.stream").exception(
+                "Stream run failed for thread_id=%s assistant_id=%s",
+                self._thread_id,
+                self._assistant_id,
+            )
             self.run_error.emit(str(exc))
 
 
@@ -353,7 +381,7 @@ _ROLE_DESCRIPTION = Qt.UserRole + 2  # str  – description
 class MainWindow(QMainWindow):
     logout_requested = pyqtSignal()
 
-    def __init__(self, user: dict, api_url: str = "http://localhost:2024"):
+    def __init__(self, user: dict, api_url: str = "http://127.0.0.1:8000"):
         super().__init__()
         self.user = user
         self.client = LangGraphClient(base_url=api_url)
@@ -380,6 +408,7 @@ class MainWindow(QMainWindow):
         self._attached_files: list[str] = []
         self._attached_folder: str = ""
         self._viewer_registry = build_default_viewer_registry()
+        self._thread_needs_rehydrate: bool = False
         self._streaming: bool = False
         self._cursor_visible: bool = True
 
@@ -926,26 +955,95 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self.status_bar.showMessage(f"Error loading agents: {exc}", 5000)
 
+    def _resolve_assistant_id(
+        self,
+        assistant_id: str,
+        agent_name: str = "",
+        description: str = "",
+    ) -> str:
+        raw_id = str(assistant_id or "").strip()
+        if not raw_id:
+            return ""
+
+        for ag in self._agent_pool:
+            current_id = str(ag.get("assistant_id") or "").strip()
+            graph_id = str(ag.get("graph_id") or "").strip()
+            if raw_id == current_id or raw_id == graph_id:
+                return current_id or graph_id or raw_id
+
+        normalized_name = str(agent_name or "").strip().lower()
+        if normalized_name:
+            name_matches = [
+                ag for ag in self._agent_pool
+                if normalized_name in {
+                    str(ag.get("_display_name") or "").strip().lower(),
+                    str(ag.get("name") or "").strip().lower(),
+                    str(ag.get("graph_id") or "").strip().lower(),
+                }
+            ]
+            if len(name_matches) == 1:
+                return str(name_matches[0].get("assistant_id") or raw_id)
+
+        normalized_desc = str(description or "").strip().lower()
+        if normalized_desc:
+            desc_matches = [
+                ag for ag in self._agent_pool
+                if normalized_desc == str(
+                    ag.get("_display_description")
+                    or ag.get("description")
+                    or ""
+                ).strip().lower()
+            ]
+            if len(desc_matches) == 1:
+                return str(desc_matches[0].get("assistant_id") or raw_id)
+
+        return raw_id
+
     def _populate_agent_list(self, rows: list) -> None:
+        previous_agent_id = str(self._current_agent_id or "").strip()
+        previous_row_id = int(self._current_user_agent_id or 0)
         self.agent_list.clear()
+        selected_item: Optional[QListWidgetItem] = None
         for row in (rows or []):
-            name = row.get("agent_name") or row.get("agent_id", "?")
+            raw_agent_id = str(row.get("agent_id") or "").strip()
+            name = row.get("agent_name") or raw_agent_id or "?"
             desc = str(row.get("description") or "").strip()
             if not desc:
-                desc = self._agent_pool_description_for(
-                    str(row.get("agent_id") or "")
-                )
+                desc = self._agent_pool_description_for(raw_agent_id)
             if desc.startswith("Graph:"):
                 desc = ""
+            resolved_agent_id = self._resolve_assistant_id(
+                raw_agent_id,
+                agent_name=str(name),
+                description=desc,
+            )
+            if not desc:
+                desc = self._agent_pool_description_for(resolved_agent_id)
             item = QListWidgetItem(f"  🤖  {name}")
-            item.setData(_ROLE_AGENT_ID, row["agent_id"])
+            item.setData(_ROLE_AGENT_ID, resolved_agent_id or raw_agent_id)
             item.setData(_ROLE_ROW_ID, row["id"])
             item.setData(_ROLE_DESCRIPTION, desc)
-            tooltip = f"ID: {row['agent_id']}"
+            tooltip = f"ID: {resolved_agent_id or raw_agent_id}"
+            if raw_agent_id and resolved_agent_id and raw_agent_id != resolved_agent_id:
+                tooltip += f"\nLegacy ID: {raw_agent_id}"
             if desc:
                 tooltip += f"\n\n{desc[:200]}"
             item.setToolTip(tooltip)
             self.agent_list.addItem(item)
+            if previous_row_id and int(row.get("id") or 0) == previous_row_id:
+                selected_item = item
+            elif previous_agent_id and (resolved_agent_id or raw_agent_id) == previous_agent_id:
+                selected_item = item
+
+        if self.agent_list.count() <= 0:
+            self._current_agent_id = ""
+            self._current_user_agent_id = 0
+            return
+
+        if selected_item is None:
+            selected_item = self.agent_list.item(0)
+        if selected_item is not None:
+            self.agent_list.setCurrentItem(selected_item)
 
     def _agent_pool_description_for(self, assistant_id: str) -> str:
         for ag in self._agent_pool:
@@ -1011,6 +1109,8 @@ class MainWindow(QMainWindow):
                     for i in range(self.agent_list.count())
                 ]
             )
+            if self.agent_list.count() > 0:
+                self.agent_list.setCurrentRow(0)
             # Also do a full reload from server for consistency
             self._load_my_agents()
             name = row.get("agent_name") or row.get("agent_id", "?")
@@ -1127,6 +1227,13 @@ class MainWindow(QMainWindow):
             item.setToolTip(t["updated_at"])
             self.conv_list.addItem(item)
 
+    def _select_conversation_item(self, thread_id: str) -> None:
+        for index in range(self.conv_list.count()):
+            item = self.conv_list.item(index)
+            if item and item.data(Qt.UserRole) == thread_id:
+                self.conv_list.setCurrentItem(item)
+                return
+
     def _on_conv_selected(self, current: QListWidgetItem, _prev) -> None:
         if not current:
             return
@@ -1160,6 +1267,7 @@ class MainWindow(QMainWindow):
 
         self._current_thread_id = tid
         self._messages = []
+        self._thread_needs_rehydrate = False
         self.chat_title_label.setText("  💬  New Conversation")
         self._render_chat()
         self.status_bar.showMessage("New conversation created.", 3000)
@@ -1197,6 +1305,7 @@ class MainWindow(QMainWindow):
         if self._current_thread_id == tid:
             self._current_thread_id = ""
             self._messages = []
+            self._thread_needs_rehydrate = False
             self.chat_title_label.setText("Select a conversation.")
             self._render_chat()
 
@@ -1235,9 +1344,11 @@ class MainWindow(QMainWindow):
         self._history_thread = qthread
         qthread.start()
 
-    def _on_history_loaded(self, messages: list) -> None:
+    def _on_history_loaded(self, messages: list, source: str) -> None:
         self._messages = list(messages)
+        self._thread_needs_rehydrate = source == "snapshot" and bool(messages)
         if not self._messages:
+            self._thread_needs_rehydrate = False
             self._messages = [
                 {"role": "system",
                  "content": "No messages yet — start the conversation!"}
@@ -1245,6 +1356,7 @@ class MainWindow(QMainWindow):
         self._render_chat()
 
     def _on_history_error(self, err: str) -> None:
+        self._thread_needs_rehydrate = False
         self._messages = [
             {"role": "system", "content": f"⚠ Could not load history: {err}"}
         ]
@@ -1284,6 +1396,58 @@ class MainWindow(QMainWindow):
             snapshot.append({"role": role, "content": content})
         return snapshot
 
+    def _langgraph_history_messages(self, user_payload: str) -> list[dict]:
+        messages: list[dict] = []
+        role_map = {"user": "human", "assistant": "ai"}
+        for msg in self._messages:
+            role = str(msg.get("role") or "").strip().lower()
+            mapped_role = role_map.get(role)
+            if not mapped_role:
+                continue
+            content = msg.get("content", "")
+            if content is None:
+                content = ""
+            elif not isinstance(content, (str, list, dict)):
+                content = str(content)
+            if mapped_role == "ai" and isinstance(content, str) and not content.strip():
+                continue
+            messages.append({"role": mapped_role, "content": content})
+        messages.append({"role": "human", "content": user_payload})
+        return messages
+
+    def _create_replacement_thread(self) -> str:
+        info = self.client.create_thread(
+            metadata={
+                "user_id": self.user["id"],
+                "working_folder": self._working_folder,
+                "user_service_url": get_base_url(),
+            }
+        )
+        new_thread_id = str(info.get("thread_id") or "").strip()
+        if not new_thread_id:
+            raise RuntimeError("Server returned no replacement thread_id.")
+        update_thread_id(self._current_thread_id, new_thread_id, self.user["id"])
+        self._current_thread_id = new_thread_id
+        self._thread_needs_rehydrate = True
+        self._refresh_conversations()
+        self._select_conversation_item(new_thread_id)
+        return new_thread_id
+
+    def _should_rehydrate_thread(self) -> bool:
+        if self._thread_needs_rehydrate:
+            return True
+        if not self._current_thread_id:
+            return False
+        local_messages = self._snapshot_thread_messages()
+        if not local_messages:
+            return False
+        try:
+            state = self.client.get_thread_state(self._current_thread_id)
+        except Exception:
+            return True
+        remote_messages = get_messages_from_state(state or {})
+        return len(remote_messages) < len(local_messages)
+
     def _persist_current_thread_snapshot(self) -> None:
         if not self._current_thread_id:
             return
@@ -1313,6 +1477,21 @@ class MainWindow(QMainWindow):
             attached_files,
             attached_folder,
         )
+        history_messages = None
+        if self._should_rehydrate_thread():
+            try:
+                self.client.get_thread_state(self._current_thread_id)
+            except Exception:
+                try:
+                    self._create_replacement_thread()
+                except Exception as exc:
+                    QMessageBox.critical(
+                        self,
+                        "Conversation Recovery",
+                        f"Could not recover the conversation thread:\n{exc}",
+                    )
+                    return
+            history_messages = self._langgraph_history_messages(user_payload)
         self.input_edit.clear()
         self._clear_attachments()
         self._messages.append({"role": "user", "content": user_payload})
@@ -1321,7 +1500,6 @@ class MainWindow(QMainWindow):
         self._cursor_visible = True
         self._render_chat()
         self._set_busy(True)
-        self._render_timer.start()
 
         worker = StreamWorker(
             self.client,
@@ -1333,6 +1511,7 @@ class MainWindow(QMainWindow):
             user_service_url=get_base_url(),
             attached_files=attached_files,
             attached_folder=attached_folder,
+            history_messages=history_messages,
         )
         qthread = QThread(self)
         worker.moveToThread(qthread)
@@ -1368,8 +1547,7 @@ class MainWindow(QMainWindow):
             self._messages.append({"role": "assistant", "content": token})
 
     def _render_tick(self) -> None:
-        self._cursor_visible = not self._cursor_visible
-        self._render_chat()
+        return
 
     def _on_stream_done(self) -> None:
         self._streaming = False
@@ -1510,10 +1688,6 @@ class MainWindow(QMainWindow):
         role = msg["role"]
         content = msg.get("content", "")
 
-        if is_streaming:
-            cursor_char = "▌" if self._cursor_visible else " "
-            content = content + cursor_char
-
         file_messages: list[dict] = []
         json_content = ""
         text_content = str(content)
@@ -1555,6 +1729,12 @@ class MainWindow(QMainWindow):
             bg = "#141428" if not is_streaming else "#111124"
             lbl_color = "#3a9080" if not is_streaming else "#3ab8c8"
             md = _render_markdown_html(text_content)
+            cursor_html = ""
+            if is_streaming and self._cursor_visible:
+                cursor_html = (
+                    "<span style='display:inline-block; width:0.7em; color:#3ab8c8;"
+                    " font-weight:600;'>▌</span>"
+                )
             return (
                 structured_html +
                 "<table><tr>"
@@ -1562,7 +1742,7 @@ class MainWindow(QMainWindow):
                 f"<td bgcolor='{bg}' style='padding:10px 14px;"
                 " color:#c8d8e8; vertical-align:top;'>"
                 f"<div class='lbl' style='color:{lbl_color};'>ASSISTANT</div>"
-                f"<div class='msg markdown'>{md}</div>"
+                f"<div class='msg markdown'>{md}{cursor_html}</div>"
                 "</td>"
                 "<td width='20%'></td>"
                 "</tr></table>"
@@ -2122,7 +2302,7 @@ class MainWindow(QMainWindow):
                 self,
                 "Connection Failed",
                 f"❌ Cannot reach the server:\n{self.client.base_url}\n\n"
-                "Make sure `langgraph dev` is running.",
+                "Make sure the embedded graph server is running.",
             )
 
     def _on_logout(self) -> None:

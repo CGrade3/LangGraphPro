@@ -19,7 +19,7 @@
             "name": "Python main",
             "type": "debugpy",
             "request": "launch",
-            "program": "${workspaceFolder}/main.py",
+            "program": "${workspaceFolder}/qt_client/main.py",
             "console": "integratedTerminal",
             "cwd": "${workspaceFolder}",
             "env": {

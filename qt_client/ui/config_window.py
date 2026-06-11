@@ -1,16 +1,12 @@
 """LLM Config editor window.
 
-Reads / writes  ../src/config/LLMConfig.json relative to the qt_client folder.
+Reads / writes ../src/config/LLMConfig.json relative to the qt_client folder.
 Allows selecting the active provider and editing per-provider settings.
-Provides a button to kill + relaunch `langgraph dev` so changes take effect.
 """
 
 from __future__ import annotations
 
 import json
-import os
-import subprocess
-import sys
 from pathlib import Path
 
 from PyQt5.QtCore import Qt
@@ -160,9 +156,9 @@ class ConfigWindow(QDialog):
         # Bottom buttons
         btn_row = QHBoxLayout()
 
-        self.restart_btn = QPushButton("💾 Save & Restart Server")
+        self.restart_btn = QPushButton("Save And Close")
         self.restart_btn.setToolTip(
-            "Save config then restart `langgraph dev` so the new settings take effect."
+            "Save config and close this dialog. Restart the application for the new settings to take effect."
         )
         self.restart_btn.clicked.connect(self._on_save_and_restart)
         btn_row.addWidget(self.restart_btn)
@@ -227,7 +223,7 @@ class ConfigWindow(QDialog):
                 self,
                 "Saved",
                 "LLMConfig.json saved.\n\n"
-                "Restart the LangGraph server for changes to take effect.",
+                "Restart the application for changes to take effect.",
             )
             self.accept()
         except Exception as exc:
@@ -238,58 +234,12 @@ class ConfigWindow(QDialog):
         cfg = self._collect_config()
         try:
             _save_config(cfg)
-        except Exception as exc:
-            QMessageBox.critical(
-                self, "Save Error", f"Could not save config:\n{exc}")
-            return
-
-        # Try to find and kill existing langgraph dev process, then restart
-        try:
-            project_root = _CONFIG_PATH.parent.parent.parent
-            self._restart_langgraph(project_root)
             QMessageBox.information(
                 self,
-                "Restarted",
-                "Config saved and `langgraph dev` restarted.\n"
-                "Wait a few seconds for the server to be ready.",
+                "Saved",
+                "Config saved.\n\nRestart the application for the new settings to take effect.",
             )
             self.accept()
         except Exception as exc:
-            QMessageBox.warning(
-                self,
-                "Restart Failed",
-                f"Config was saved but could not restart server:\n{exc}\n\n"
-                "Please restart it manually.",
-            )
-
-    @staticmethod
-    def _restart_langgraph(project_root: Path) -> None:
-        """Kill any running `langgraph dev` and start a new one."""
-        # Kill existing (best-effort, cross-platform)
-        if sys.platform == "win32":
-            subprocess.run(
-                ["taskkill", "/F", "/IM", "langgraph.exe"],
-                capture_output=True,
-            )
-            # Also try killing via port 2024
-            subprocess.run(
-                "for /f \"tokens=5\" %a in ('netstat -aon ^| findstr :2024') do taskkill /F /PID %a",
-                shell=True,
-                capture_output=True,
-            )
-        else:
-            subprocess.run(["pkill", "-f", "langgraph dev"],
-                           capture_output=True)
-
-        # Start new instance detached
-        env = os.environ.copy()
-        kwargs: dict = {
-            "cwd": str(project_root),
-            "env": env,
-        }
-        if sys.platform == "win32":
-            kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-        else:
-            kwargs["start_new_session"] = True
-
-        subprocess.Popen(["langgraph", "dev"], **kwargs)
+            QMessageBox.critical(
+                self, "Save Error", f"Could not save config:\n{exc}")

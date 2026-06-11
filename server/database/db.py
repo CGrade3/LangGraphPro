@@ -31,6 +31,7 @@ def reset_db() -> None:
     with _get_conn() as conn:
         conn.executescript(
             """
+            DROP TABLE IF EXISTS graph_threads;
             DROP TABLE IF EXISTS user_threads;
             DROP TABLE IF EXISTS user_agents;
             DROP TABLE IF EXISTS users;
@@ -71,6 +72,15 @@ def init_db() -> None:
                 state_json    TEXT    NOT NULL DEFAULT '{}',
                 created_at    TEXT    NOT NULL,
                 updated_at    TEXT    NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS graph_threads (
+                thread_id     TEXT PRIMARY KEY,
+                assistant_id  TEXT NOT NULL DEFAULT '',
+                graph_id      TEXT NOT NULL DEFAULT '',
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                created_at    TEXT NOT NULL,
+                updated_at    TEXT NOT NULL
             );
             """
         )
@@ -249,6 +259,22 @@ def update_thread_title(thread_id: str, title: str) -> None:
         )
 
 
+def update_thread_id(thread_id: str, new_thread_id: str, user_id: int) -> dict | None:
+    """Replace the LangGraph thread id for an existing conversation row."""
+    now = datetime.now().isoformat()
+    with _get_conn() as conn:
+        conn.execute(
+            "UPDATE user_threads SET thread_id = ?, updated_at = ? "
+            "WHERE thread_id = ? AND user_id = ?",
+            (new_thread_id, now, thread_id, user_id),
+        )
+        row = conn.execute(
+            "SELECT * FROM user_threads WHERE thread_id = ? AND user_id = ?",
+            (new_thread_id, user_id),
+        ).fetchone()
+        return dict(row) if row else None
+
+
 def touch_thread(thread_id: str) -> None:
     """Update the thread's updated_at timestamp."""
     now = datetime.now().isoformat()
@@ -306,3 +332,83 @@ def delete_thread(thread_id: str, user_id: int) -> None:
             (thread_id, user_id),
         )
 
+
+def _decode_json(raw: str) -> dict:
+    text = str(raw or "").strip()
+    if not text:
+        return {}
+    try:
+        data = json.loads(text)
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _graph_thread_row_to_dict(row: sqlite3.Row | None) -> dict | None:
+    if not row:
+        return None
+    return {
+        "thread_id": str(row["thread_id"] or ""),
+        "assistant_id": str(row["assistant_id"] or ""),
+        "graph_id": str(row["graph_id"] or ""),
+        "metadata": _decode_json(str(row["metadata_json"] or "{}")),
+        "created_at": str(row["created_at"] or ""),
+        "updated_at": str(row["updated_at"] or ""),
+    }
+
+
+def add_graph_thread(
+    thread_id: str,
+    metadata: dict | None = None,
+    assistant_id: str = "",
+    graph_id: str = "",
+) -> dict:
+    """Create or return a graph-runtime thread record."""
+    now = datetime.now().isoformat()
+    raw_metadata = json.dumps(metadata or {}, ensure_ascii=False)
+    with _get_conn() as conn:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO graph_threads
+            (thread_id, assistant_id, graph_id, metadata_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (thread_id, assistant_id, graph_id, raw_metadata, now, now),
+        )
+        row = conn.execute(
+            "SELECT * FROM graph_threads WHERE thread_id = ?",
+            (thread_id,),
+        ).fetchone()
+    result = _graph_thread_row_to_dict(row)
+    if result is None:
+        raise RuntimeError(f"Failed to create graph thread '{thread_id}'.")
+    return result
+
+
+def get_graph_thread(thread_id: str) -> dict | None:
+    """Return one graph-runtime thread record."""
+    with _get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM graph_threads WHERE thread_id = ?",
+            (thread_id,),
+        ).fetchone()
+    return _graph_thread_row_to_dict(row)
+
+
+def bind_graph_thread(thread_id: str, assistant_id: str, graph_id: str) -> dict | None:
+    """Bind a graph-runtime thread to an assistant/graph pair."""
+    now = datetime.now().isoformat()
+    with _get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE graph_threads
+            SET assistant_id = ?, graph_id = ?, updated_at = ?
+            WHERE thread_id = ?
+            """,
+            (assistant_id, graph_id, now, thread_id),
+        )
+        row = conn.execute(
+            "SELECT * FROM graph_threads WHERE thread_id = ?",
+            (thread_id,),
+        ).fetchone()
+    return _graph_thread_row_to_dict(row)

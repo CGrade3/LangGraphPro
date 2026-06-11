@@ -4,7 +4,7 @@ LangGraph Qt Client — entry point.
 Usage
 -----
     cd qt_client
-    python main.py [--url http://localhost:2024]
+    python main.py [--url http://127.0.0.1:8000]
 
 The built-in FastAPI user-service is started automatically in a background
 thread (uvicorn) and stopped when the Qt application exits.
@@ -13,15 +13,26 @@ No separate server process is needed.
 
 # ── sys.path MUST be set up before any local imports ────────────────────
 import argparse
+import faulthandler
 import importlib.util
+import logging
 import os
 import sys
 import threading
 import time
+import traceback
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
+
+# Absolute path to the project root and logs directory
+_PROJECT_ROOT = os.path.normpath(os.path.join(_HERE, ".."))
+_LOG_DIR = os.path.join(_PROJECT_ROOT, "logs")
+_APP_LOG_PATH = os.path.join(_LOG_DIR, "qt_client.log")
+_FAULT_LOG_PATH = os.path.join(_LOG_DIR, "qt_client_fault.log")
+_fault_log_file = None
+_file_log_handler = None
 
 # Absolute path to the bundled server package
 _SERVER_DIR = os.path.normpath(os.path.join(_HERE, "..", "server"))
@@ -50,6 +61,76 @@ from PyQt5.QtWidgets import QApplication  # noqa: E402
 _SUPPRESS_PATTERNS = ("DirectWrite", "Fixedsys", "CreateFontFaceFromHDC")
 
 
+def _setup_runtime_logging() -> None:
+    """Initialize file logging for the Qt app and embedded server."""
+    global _fault_log_file, _file_log_handler
+
+    os.makedirs(_LOG_DIR, exist_ok=True)
+
+    root_logger = logging.getLogger()
+    root_logger.setLevel(logging.INFO)
+
+    if _file_log_handler is None:
+        handler = logging.FileHandler(_APP_LOG_PATH, encoding="utf-8")
+        handler.setLevel(logging.INFO)
+        handler.setFormatter(
+            logging.Formatter(
+                "%(asctime)s %(levelname)s [%(name)s] %(threadName)s: %(message)s"
+            )
+        )
+        root_logger.addHandler(handler)
+        _file_log_handler = handler
+
+    for logger_name in (
+        "uvicorn",
+        "uvicorn.error",
+        "uvicorn.access",
+        "fastapi",
+        "starlette",
+    ):
+        logger = logging.getLogger(logger_name)
+        logger.setLevel(logging.INFO)
+        logger.propagate = True
+
+    if _fault_log_file is None:
+        _fault_log_file = open(_FAULT_LOG_PATH, "a", encoding="utf-8")
+        faulthandler.enable(file=_fault_log_file, all_threads=True)
+
+
+def _log_unhandled_exception(
+    origin: str,
+    exc_type,
+    exc_value,
+    exc_traceback,
+) -> None:
+    if issubclass(exc_type, KeyboardInterrupt):
+        return
+    logging.getLogger("qt_client.crash").critical(
+        "Unhandled exception from %s\n%s",
+        origin,
+        "".join(traceback.format_exception(exc_type, exc_value, exc_traceback)),
+    )
+    if _fault_log_file is not None:
+        traceback.print_exception(exc_type, exc_value, exc_traceback, file=_fault_log_file)
+        _fault_log_file.flush()
+
+
+def _install_exception_hooks() -> None:
+    def _sys_hook(exc_type, exc_value, exc_traceback) -> None:
+        _log_unhandled_exception("sys.excepthook", exc_type, exc_value, exc_traceback)
+
+    def _thread_hook(args) -> None:
+        _log_unhandled_exception(
+            f"thread {args.thread.name}",
+            args.exc_type,
+            args.exc_value,
+            args.exc_traceback,
+        )
+
+    sys.excepthook = _sys_hook
+    threading.excepthook = _thread_hook
+
+
 # type: ignore[type-arg]
 def _qt_message_handler(msg_type: QtMsgType, context, message: str) -> None:
     if any(p in message for p in _SUPPRESS_PATTERNS):
@@ -59,6 +140,7 @@ def _qt_message_handler(msg_type: QtMsgType, context, message: str) -> None:
             QtMsgType.QtWarningMsg,
             QtMsgType.QtCriticalMsg,
             QtMsgType.QtFatalMsg):
+        logging.getLogger("qt.qt_message").warning(message)
         print(message, file=sys.stderr)
 
 
@@ -271,6 +353,7 @@ def _start_embedded_server() -> None:
         port=_EMBEDDED_PORT,
         log_level="warning",
         access_log=False,
+        log_config=None,
     )
     _uvicorn_server = uvicorn.Server(config)
     threading.Thread(
@@ -334,23 +417,37 @@ def run(api_url: str, langgraph_url: str) -> None:
 
 
 def main() -> None:
+    _setup_runtime_logging()
+    _install_exception_hooks()
+    logging.getLogger("qt_client").info(
+        "Qt client starting. Logs: %s ; faults: %s",
+        _APP_LOG_PATH,
+        _FAULT_LOG_PATH,
+    )
     parser = argparse.ArgumentParser(description="LangGraph Qt Client")
     parser.add_argument(
         "--url",
-        default="http://localhost:2024",
-        help="LangGraph server base URL (default: http://localhost:2024)",
+        default=_EMBEDDED_URL,
+        help=f"LangGraph server base URL (default: {_EMBEDDED_URL})",
     )
     args = parser.parse_args()
 
-    # ── Start the embedded FastAPI user-service ──────────────────────────────
-    print("🚀  Starting embedded user-service …", flush=True)
+    # Start the embedded FastAPI graph server.
+    print("Starting embedded graph server...", flush=True)
+    logging.getLogger("qt_client").info("Starting embedded graph server.")
     _start_embedded_server()
     if not _wait_for_server():
+        logging.getLogger("qt_client").error(
+            "Embedded server failed to start within %s seconds.",
+            15,
+        )
         print(
-            "❌  Embedded server failed to start within 15 s — aborting.",
-            file=sys.stderr)
+            "Embedded server failed to start within 15 s; aborting.",
+            file=sys.stderr,
+        )
         sys.exit(1)
-    print("✅  User-service ready.", flush=True)
+    print("Embedded graph server ready.", flush=True)
+    logging.getLogger("qt_client").info("Embedded graph server ready.")
     # ────────────────────────────────────────────────────────────────────────
 
     # Configure the HTTP client layer — always uses the local embedded server
@@ -383,7 +480,10 @@ def main() -> None:
     try:
         run(api_url=_EMBEDDED_URL, langgraph_url=args.url)
     finally:
+        logging.getLogger("qt_client").info("Stopping embedded graph server.")
         _stop_embedded_server()
+        if _fault_log_file is not None:
+            _fault_log_file.flush()
     sys.exit(0)
 
 

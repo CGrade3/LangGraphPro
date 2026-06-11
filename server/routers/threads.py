@@ -14,6 +14,7 @@ from server.database.db import (
     get_threads,
     save_thread_state_snapshot,
     touch_thread,
+    update_thread_id,
     update_thread_title,
 )
 
@@ -29,6 +30,7 @@ class AddThreadRequest(BaseModel):
 
 class PatchThreadRequest(BaseModel):
     title: Optional[str] = None
+    new_thread_id: Optional[str] = None
     touch: bool = False
 
 
@@ -56,16 +58,24 @@ def create_thread(user_id: int, body: AddThreadRequest) -> dict:
 
 @router.patch("/{thread_id}", summary="Update thread title or touch timestamp")
 def patch_thread(user_id: int, thread_id: str, body: PatchThreadRequest) -> dict:
+    effective_thread_id = thread_id
+    if body.new_thread_id is not None:
+        if not body.new_thread_id.strip():
+            raise HTTPException(status_code=422, detail="new_thread_id is required.")
+        row = update_thread_id(thread_id, body.new_thread_id, user_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Thread not found.")
+        effective_thread_id = body.new_thread_id
     if body.title is not None:
-        update_thread_title(thread_id, body.title)
+        update_thread_title(effective_thread_id, body.title)
     if body.touch:
-        touch_thread(thread_id)
+        touch_thread(effective_thread_id)
     # Return updated list entry (first match)
     rows = get_threads(user_id)
     for t in rows:
-        if t["thread_id"] == thread_id:
+        if t["thread_id"] == effective_thread_id:
             return t
-    return {"thread_id": thread_id}
+    return {"thread_id": effective_thread_id}
 
 
 @router.get("/{thread_id}/state", summary="Get persisted thread state snapshot")

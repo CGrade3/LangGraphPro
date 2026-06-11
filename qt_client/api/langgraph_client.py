@@ -11,7 +11,7 @@ from typing import Generator, Any
 
 import requests
 
-DEFAULT_BASE_URL = "http://localhost:2024"
+DEFAULT_BASE_URL = "http://127.0.0.1:8000"
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _AGENT_METADATA_PATH = _PROJECT_ROOT / "agent_metadata.json"
 
@@ -249,10 +249,11 @@ class LangGraphClient:
         user_service_url: str = "",
         attached_files: list[str] | None = None,
         attached_folder: str = "",
+        messages: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "changeme": user_input,
-            "messages": [{"role": "human", "content": user_input}],
+            "messages": messages or [{"role": "human", "content": user_input}],
         }
         if user_id:
             payload["user_id"] = user_id
@@ -275,7 +276,8 @@ class LangGraphClient:
             working_folder: str = "",
             user_service_url: str = "",
             attached_files: list[str] | None = None,
-            attached_folder: str = "") -> dict:
+            attached_folder: str = "",
+            messages: list[dict[str, Any]] | None = None) -> dict:
         """
         Run an agent synchronously and return the final state dict.
         Uses the 'changeme' input field that the default graph reads.
@@ -289,6 +291,7 @@ class LangGraphClient:
                 user_service_url,
                 attached_files,
                 attached_folder,
+                messages,
             ),
         }
         try:
@@ -312,6 +315,7 @@ class LangGraphClient:
         user_service_url: str = "",
         attached_files: list[str] | None = None,
         attached_folder: str = "",
+        messages: list[dict[str, Any]] | None = None,
     ) -> Generator[dict, None, None]:
         """
         Stream an agent run as Server-Sent Events.
@@ -327,6 +331,7 @@ class LangGraphClient:
                 user_service_url,
                 attached_files,
                 attached_folder,
+                messages,
             ),
             "stream_mode": ["messages", "values"],
         }
