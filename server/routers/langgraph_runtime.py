@@ -34,6 +34,18 @@ class RunRequest(BaseModel):
     stream_mode: list[str] | None = None
 
 
+class ApprovedToolCall(BaseModel):
+    index: int | None = None
+    id: str | None = None
+    name: str | None = None
+    args: dict[str, Any] = Field(default_factory=dict)
+
+
+class ToolApprovalRequest(BaseModel):
+    tool_calls: list[ApprovedToolCall] = Field(default_factory=list)
+    stream_mode: list[str] | None = None
+
+
 @router.get("/ok")
 def ok() -> dict[str, bool]:
     return {"ok": True}
@@ -107,6 +119,14 @@ def get_thread_history(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+@router.get("/threads/{thread_id}/pending-tool")
+def get_pending_tool(thread_id: str) -> dict[str, Any]:
+    try:
+        return get_graph_runtime().get_pending_tool(thread_id)
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 @router.post("/threads/{thread_id}/runs/wait")
 def run_wait(thread_id: str, body: RunRequest) -> dict[str, Any]:
     try:
@@ -130,6 +150,33 @@ def run_stream(thread_id: str, body: RunRequest) -> StreamingResponse:
             thread_id=thread_id,
             assistant_id=body.assistant_id,
             input_payload=body.input,
+            stream_mode=body.stream_mode,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return StreamingResponse(
+        iterator,
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.post("/threads/{thread_id}/tool-approval/stream")
+def approve_tool_stream(
+    thread_id: str,
+    body: ToolApprovalRequest,
+) -> StreamingResponse:
+    try:
+        runtime = get_graph_runtime()
+        iterator = runtime.resume_tool_stream(
+            thread_id=thread_id,
+            approved_tool_calls=[item.model_dump() for item in body.tool_calls],
             stream_mode=body.stream_mode,
         )
     except KeyError as exc:

@@ -49,6 +49,7 @@ from api.langgraph_client import (
     LangGraphClient,
     extract_text_from_event,
     get_messages_from_state,
+    get_tool_approval_from_event,
 )
 from api.tool_scanner import scan_tools
 from api.user_api import (
@@ -68,6 +69,7 @@ from api.user_api import (
 )
 from ui.agent_picker_dialog import AgentPickerDialog
 from ui.config_window import ConfigWindow
+from ui.tool_approval_dialog import ToolApprovalPanel
 from ui.tools_dialog import ToolsDialog
 from ui.viewers import ViewerHost, build_default_viewer_registry
 
@@ -215,6 +217,7 @@ class StreamWorker(QObject):
     token_received = pyqtSignal(str)
     run_finished = pyqtSignal()
     run_error = pyqtSignal(str)
+    tool_approval_required = pyqtSignal(dict)
 
     def __init__(
         self,
@@ -228,6 +231,7 @@ class StreamWorker(QObject):
         attached_files: list[str],
         attached_folder: str = "",
         history_messages: list[dict] | None = None,
+        resume_tool_calls: list[dict] | None = None,
     ):
         super().__init__()
         self._client = client
@@ -240,6 +244,7 @@ class StreamWorker(QObject):
         self._attached_files = attached_files
         self._attached_folder = attached_folder
         self._history_messages = history_messages
+        self._resume_tool_calls = list(resume_tool_calls or [])
         self._cancelled = False
 
     def cancel(self) -> None:
@@ -247,19 +252,30 @@ class StreamWorker(QObject):
 
     def run(self) -> None:
         try:
-            for event in self._client.run_stream(
-                self._thread_id,
-                self._assistant_id,
-                self._user_input,
-                user_id=self._user_id,
-                working_folder=self._working_folder,
-                user_service_url=self._user_service_url,
-                attached_files=self._attached_files,
-                attached_folder=self._attached_folder,
-                messages=self._history_messages,
-            ):
+            if self._resume_tool_calls:
+                iterator = self._client.approve_tool_stream(
+                    self._thread_id,
+                    self._resume_tool_calls,
+                )
+            else:
+                iterator = self._client.run_stream(
+                    self._thread_id,
+                    self._assistant_id,
+                    self._user_input,
+                    user_id=self._user_id,
+                    working_folder=self._working_folder,
+                    user_service_url=self._user_service_url,
+                    attached_files=self._attached_files,
+                    attached_folder=self._attached_folder,
+                    messages=self._history_messages,
+                )
+            for event in iterator:
                 if self._cancelled:
                     break
+                pending_tool = get_tool_approval_from_event(event)
+                if pending_tool:
+                    self.tool_approval_required.emit(pending_tool)
+                    return
                 token = extract_text_from_event(event)
                 if token:
                     self.token_received.emit(token)
@@ -411,6 +427,7 @@ class MainWindow(QMainWindow):
         self._thread_needs_rehydrate: bool = False
         self._streaming: bool = False
         self._cursor_visible: bool = True
+        self._pending_tool_request: dict | None = None
 
         self._render_timer = QTimer(self)
         self._render_timer.setInterval(50)
@@ -629,6 +646,10 @@ class MainWindow(QMainWindow):
             "QScrollBar::sub-line:vertical { height:0; }"
         )
         rl.addWidget(self.chat_display, 1)
+
+        self.tool_approval_panel = ToolApprovalPanel()
+        self.tool_approval_panel.approved.connect(self._resume_tool_call)
+        rl.addWidget(self.tool_approval_panel)
 
         # Spinner
         self.spinner = ThinkingSpinner()
@@ -1151,6 +1172,7 @@ class MainWindow(QMainWindow):
             self._current_user_agent_id = 0
             self._current_thread_id = ""
             self._messages = []
+            self._hide_tool_approval_panel()
             self.chat_title_label.setText(
                 "Select an agent and open a conversation"
             )
@@ -1268,6 +1290,7 @@ class MainWindow(QMainWindow):
         self._current_thread_id = tid
         self._messages = []
         self._thread_needs_rehydrate = False
+        self._hide_tool_approval_panel()
         self.chat_title_label.setText("  💬  New Conversation")
         self._render_chat()
         self.status_bar.showMessage("New conversation created.", 3000)
@@ -1306,6 +1329,7 @@ class MainWindow(QMainWindow):
             self._current_thread_id = ""
             self._messages = []
             self._thread_needs_rehydrate = False
+            self._hide_tool_approval_panel()
             self.chat_title_label.setText("Select a conversation.")
             self._render_chat()
 
@@ -1327,6 +1351,7 @@ class MainWindow(QMainWindow):
             self._history_thread.quit()
             self._history_thread.wait(2000)
 
+        self._hide_tool_approval_panel()
         self._messages = [{"role": "system",
                            "content": "⏳  Loading conversation…"}]
         self._render_chat()
@@ -1354,9 +1379,11 @@ class MainWindow(QMainWindow):
                  "content": "No messages yet — start the conversation!"}
             ]
         self._render_chat()
+        self._refresh_pending_tool_panel()
 
     def _on_history_error(self, err: str) -> None:
         self._thread_needs_rehydrate = False
+        self._hide_tool_approval_panel()
         self._messages = [
             {"role": "system", "content": f"⚠ Could not load history: {err}"}
         ]
@@ -1471,6 +1498,8 @@ class MainWindow(QMainWindow):
             self._new_conversation()
             if not self._current_thread_id:
                 return
+        if self._maybe_resolve_pending_tool():
+            return
 
         user_payload = self._message_with_attachments(
             text,
@@ -1518,7 +1547,11 @@ class MainWindow(QMainWindow):
         worker.token_received.connect(self._on_token)
         worker.run_finished.connect(self._on_stream_done)
         worker.run_error.connect(self._on_stream_error)
+        worker.tool_approval_required.connect(self._on_tool_approval_required)
         qthread.started.connect(worker.run)
+        worker.run_finished.connect(qthread.quit)
+        worker.run_error.connect(qthread.quit)
+        worker.tool_approval_required.connect(qthread.quit)
         self._stream_worker = worker
         self._stream_thread = qthread
         qthread.start()
@@ -1550,6 +1583,8 @@ class MainWindow(QMainWindow):
         return
 
     def _on_stream_done(self) -> None:
+        self._pending_tool_request = None
+        self._hide_tool_approval_panel(clear_request=False)
         self._streaming = False
         self._render_timer.stop()
         self._cursor_visible = False
@@ -1588,6 +1623,98 @@ class MainWindow(QMainWindow):
                 f"Warning: Could not persist conversation snapshot: {exc}",
                 5000,
             )
+
+    def _maybe_resolve_pending_tool(self) -> bool:
+        if not self._current_thread_id:
+            return False
+        try:
+            pending = self.client.get_pending_tool(self._current_thread_id)
+        except Exception:
+            return False
+        if not pending.get("pending"):
+            self._hide_tool_approval_panel()
+            return False
+        self._pending_tool_request = pending
+        self._show_tool_approval_panel(pending)
+        self.status_bar.showMessage(
+            "This conversation is waiting for tool parameter confirmation.",
+            5000,
+        )
+        return True
+
+    def _on_tool_approval_required(self, pending_tool: dict) -> None:
+        self._pending_tool_request = pending_tool
+        self._streaming = False
+        self._render_timer.stop()
+        self._cursor_visible = False
+        self._cleanup_stream_thread()
+        self._set_busy(False)
+        self._render_chat()
+        self.status_bar.showMessage("Tool call is waiting for confirmation.", 5000)
+        self._show_tool_approval_panel(pending_tool)
+
+    def _show_tool_approval_panel(self, pending_tool: dict) -> None:
+        self._pending_tool_request = pending_tool
+        self.tool_approval_panel.set_pending_tool(pending_tool)
+        self._set_busy(False)
+
+    def _hide_tool_approval_panel(self, clear_request: bool = True) -> None:
+        self.tool_approval_panel.clear_pending_tool()
+        if clear_request:
+            self._pending_tool_request = None
+        if not self._streaming:
+            self._set_busy(False)
+
+    def _refresh_pending_tool_panel(self) -> None:
+        if not self._current_thread_id:
+            self._hide_tool_approval_panel()
+            return
+        try:
+            pending = self.client.get_pending_tool(self._current_thread_id)
+        except Exception:
+            self._hide_tool_approval_panel()
+            return
+        if pending.get("pending"):
+            self._show_tool_approval_panel(pending)
+        else:
+            self._hide_tool_approval_panel()
+
+    def _resume_tool_call(self, approved_tool_calls: list[dict]) -> None:
+        if not self._current_thread_id or not self._current_agent_id:
+            return
+        self._pending_tool_request = None
+        self.tool_approval_panel.clear_pending_tool()
+        self._set_busy(True)
+        self._streaming = True
+        self._cursor_visible = True
+        self._render_chat()
+
+        worker = StreamWorker(
+            self.client,
+            self._current_thread_id,
+            self._current_agent_id,
+            "",
+            user_id=self.user["id"],
+            working_folder=self._working_folder,
+            user_service_url=get_base_url(),
+            attached_files=[],
+            attached_folder="",
+            history_messages=None,
+            resume_tool_calls=approved_tool_calls,
+        )
+        qthread = QThread(self)
+        worker.moveToThread(qthread)
+        worker.token_received.connect(self._on_token)
+        worker.run_finished.connect(self._on_stream_done)
+        worker.run_error.connect(self._on_stream_error)
+        worker.tool_approval_required.connect(self._on_tool_approval_required)
+        qthread.started.connect(worker.run)
+        worker.run_finished.connect(qthread.quit)
+        worker.run_error.connect(qthread.quit)
+        worker.tool_approval_required.connect(qthread.quit)
+        self._stream_worker = worker
+        self._stream_thread = qthread
+        qthread.start()
 
     def _cleanup_stream_thread(self) -> None:
         if self._stream_thread:
@@ -2175,9 +2302,10 @@ class MainWindow(QMainWindow):
     # ──────────────────────────────────────────────────────────────
 
     def _set_busy(self, busy: bool) -> None:
-        self.send_btn.setEnabled(not busy)
+        approval_pending = bool(self._pending_tool_request) and self.tool_approval_panel.isVisible()
+        self.send_btn.setEnabled(not busy and not approval_pending)
         self.stop_btn.setEnabled(busy)
-        self.input_edit.setReadOnly(busy)
+        self.input_edit.setReadOnly(busy or approval_pending)
         if busy:
             self.spinner.start()
             self.status_bar.showMessage("Agent is thinking…")
@@ -2344,6 +2472,8 @@ _MD_LINK_RE = re.compile(rf'(?<!!)\[([^\]]+)\]\({_MD_URL_PATTERN}(?:\s+"[^"]*")?
 _MD_BOLD_RE = re.compile(r'(\*\*|__)(.+?)\1')
 _MD_ITALIC_STAR_RE = re.compile(r'(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)')
 _MD_ITALIC_UNDERSCORE_RE = re.compile(r'(?<!_)_(?!\s)(.+?)(?<!\s)_(?!_)')
+_MD_BLOCK_MATH_RE = re.compile(r"(?<!\\)\$\$([^\n$]+?)(?<!\\)\$\$")
+_MD_INLINE_MATH_RE = re.compile(r"(?<!\\)\$([^\n$]+?)(?<!\\)\$")
 
 
 def _clean_markdown_url(raw_url: str) -> str:
@@ -2353,6 +2483,15 @@ def _clean_markdown_url(raw_url: str) -> str:
     if os.path.isabs(url):
         return QUrl.fromLocalFile(os.path.normpath(url)).toString()
     return url
+
+
+def _strip_simple_math_delimiters(text: str) -> str:
+    if not text or "$" not in text:
+        return text
+
+    text = _MD_BLOCK_MATH_RE.sub(lambda m: m.group(1).strip(), text)
+    text = _MD_INLINE_MATH_RE.sub(lambda m: m.group(1).strip(), text)
+    return text
 
 
 def _split_markdown_table_row(line: str) -> list[str]:
@@ -2442,6 +2581,7 @@ def _render_markdown_inline(text: str) -> str:
         return f"@@CODE{len(code_spans) - 1}@@"
 
     rendered = _MD_INLINE_CODE_RE.sub(_stash_code, text)
+    rendered = _strip_simple_math_delimiters(rendered)
     rendered = _html.escape(rendered)
     rendered = _MD_IMAGE_RE.sub(
         lambda m: (
@@ -2469,6 +2609,7 @@ def _render_markdown_inline(text: str) -> str:
 def _render_markdown_html(text: str) -> str:
     if not isinstance(text, str):
         text = str(text or "")
+    text = _strip_simple_math_delimiters(text)
 
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     html_parts: list[str] = []

@@ -25,6 +25,15 @@ import ast
 import glob
 import os
 
+_PATH_PARAM_HINT = (
+    "Path values must use forward slashes `/`. "
+    "Do not use backslashes `\\`."
+)
+_POST_FILE_PARAM_HINT = (
+    "This argument must be a real post-processing file path, not a case folder. "
+    "If a previous folder-level analysis returned `file_message.file_name`, use that file path here."
+)
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Public API
@@ -147,12 +156,51 @@ def _extract_params(node: ast.FunctionDef, docstring: str) -> list[dict]:
                 type_str = ast.unparse(arg.annotation)   # Python 3.9+
             except Exception:
                 pass
+        description = arg_desc.get(arg.arg, "")
+        if _is_path_like_param(arg.arg, type_str):
+            description = _append_path_hint(description)
+        if _is_post_file_param(arg.arg):
+            description = _append_hint(description, _POST_FILE_PARAM_HINT)
         params.append({
             "name": arg.arg,
             "type": type_str,
-            "description": arg_desc.get(arg.arg, ""),
+            "description": description,
         })
     return params
+
+
+def _is_path_like_param(param_name: str, type_str: str) -> bool:
+    name = str(param_name or "").strip().lower()
+    type_hint = str(type_str or "").strip().lower()
+    path_tokens = (
+        "path",
+        "file",
+        "filename",
+        "dirname",
+        "dir",
+        "folder",
+        "filepath",
+        "directory",
+    )
+    return any(token in name for token in path_tokens) or "path" in type_hint
+
+
+def _append_path_hint(description: str) -> str:
+    return _append_hint(description, _PATH_PARAM_HINT)
+
+
+def _is_post_file_param(param_name: str) -> bool:
+    name = str(param_name or "").strip().lower()
+    return name in {"filename", "file_name", "filepath", "file_path", "filenamepath", "filename_path"} or name == "filename"
+
+
+def _append_hint(description: str, hint: str) -> str:
+    text = str(description or "").strip()
+    if hint in text:
+        return text
+    if not text:
+        return hint
+    return f"{text} {hint}"
 
 
 def _parse_args_section(docstring: str) -> dict[str, str]:

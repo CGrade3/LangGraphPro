@@ -361,6 +361,55 @@ class LangGraphClient:
         except requests.exceptions.RequestException as exc:
             raise RuntimeError(f"Stream error: {exc}") from exc
 
+    def get_pending_tool(self, thread_id: str) -> dict:
+        try:
+            resp = self.session.get(
+                f"{self.base_url}/threads/{thread_id}/pending-tool",
+                timeout=self.timeout,
+            )
+            resp.raise_for_status()
+            return resp.json()
+        except Exception as exc:
+            raise RuntimeError(
+                f"Failed to get pending tool for thread {thread_id}: {exc}"
+            ) from exc
+
+    def approve_tool_stream(
+        self,
+        thread_id: str,
+        tool_calls: list[dict[str, Any]],
+        stream_mode: list[str] | None = None,
+    ) -> Generator[dict, None, None]:
+        body = {
+            "tool_calls": tool_calls,
+            "stream_mode": stream_mode or ["messages", "values"],
+        }
+        try:
+            with self.session.post(
+                f"{self.base_url}/threads/{thread_id}/tool-approval/stream",
+                json=body,
+                stream=True,
+                timeout=120,
+            ) as resp:
+                resp.raise_for_status()
+                event_name = "message"
+                for raw_line in resp.iter_lines(decode_unicode=True):
+                    if not raw_line:
+                        continue
+                    if raw_line.startswith("event:"):
+                        event_name = raw_line[len("event:"):].strip()
+                    elif raw_line.startswith("data:"):
+                        data_str = raw_line[len("data:"):].strip()
+                        if data_str == "[DONE]":
+                            return
+                        try:
+                            data = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            data = data_str
+                        yield {"event": event_name, "data": data}
+        except requests.exceptions.RequestException as exc:
+            raise RuntimeError(f"Tool approval stream error: {exc}") from exc
+
 
 # ──────────────────────────────────────────────
 # Helpers to extract AI text from stream events
@@ -392,6 +441,13 @@ def extract_text_from_event(event: dict) -> str | None:
                         parts.append(block.get("text", ""))
                 return "".join(parts) or None
     return None
+
+
+def get_tool_approval_from_event(event: dict) -> dict | None:
+    if event.get("event") != "tool_approval_required":
+        return None
+    data = event.get("data")
+    return data if isinstance(data, dict) else None
 
 
 def get_messages_from_state(state: dict) -> list[dict]:

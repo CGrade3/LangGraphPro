@@ -33,7 +33,10 @@ def call_model(state: State) -> dict:
             "you are a helpful CAD assistant. When the user asks to convert "
             "a CAD file to FBX, call cad_to_fbx_tool with the CAD file path. "
             "If the user attached files, use the attached full paths from "
-            "the user message."
+            "the user message. For every tool argument that is a file path, "
+            "folder path, or working path, always output the path with "
+            "forward slashes `/` only. Never use Windows backslashes `\\` in "
+            "tool-call arguments."
         )
     )
     user_message = HumanMessage(content=state.get("changeme", ""))

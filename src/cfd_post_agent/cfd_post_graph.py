@@ -3,6 +3,7 @@ from cfd_post_agent.tools.calculate_aerodynamics_tool import calculate_aerodynam
 from cfd_post_agent.tools.cul_IntegrateVariables_tool import cul_IntegrateVariables
 from cfd_post_agent.tools.cul_mesh_quality_tool import CulMeshQuality
 from cfd_post_agent.tools.cul_velocity_gradient_tool import CulVelocityGradient
+from cfd_post_agent.tools.descriptive_statistics_tool import cul_DescriptiveStatistics
 from config.LLMConfig import llm
 from cfd_post_agent.tools.universal_single_analysis_tool import UniversalSingleAnalysis
 from cad_agent.tools.cad_to_fbx_tool import cad_to_fbx_tool
@@ -42,6 +43,14 @@ def call_model(state: State) -> dict:
             "If the user attached files, use the attached full paths from "
             "the user message. If the user attached a folder, use that single "
             "folder path when a tool asks for a case folder or directory. "
+            "If a later tool requires a post-processing file path such as "
+            "`filename` or `fileName`, never pass the case folder path to that "
+            "tool. First obtain a real file path. When a folder-level tool "
+            "such as `analysis_cal_example_tool` returns "
+            "`file_message.file_name`, reuse that exact file path as the input "
+            "for later file-based tools. When the result contains "
+            "`file_message.file_names`, choose the most relevant file path "
+            "from that list and pass a file path, not the folder path. "
             "After UniversalSingleAnalysis returns JSON, do "
             "not repeat the raw JSON. Use it to write a concise Markdown "
             "analysis that summarizes mesh size, zones, available fields, and "
@@ -51,7 +60,10 @@ def call_model(state: State) -> dict:
             "a table is clearer than prose. Prefer one compact table for mesh "
             "blocks/zones and one compact table for fields/ranges. Keep units "
             "when they are known or inferable, otherwise use '-'. The UI will "
-            "render the file_message separately as a file bubble."))
+            "render the file_message separately as a file bubble. For every "
+            "tool argument that is a file path, folder path, or working path, "
+            "always output the path with forward slashes `/` only. Never use "
+            "Windows backslashes `\\` in tool-call arguments."))
     existing_messages = list(state.get("messages", []))
     model_messages = [system_message, *existing_messages]
     if not existing_messages and state.get("changeme"):
@@ -62,7 +74,8 @@ def call_model(state: State) -> dict:
                                calculate_aerodynamics,
                                CulMeshQuality,
                                CulVelocityGradient,
-                               cul_IntegrateVariables]).invoke(model_messages)
+                               cul_IntegrateVariables,
+                               cul_DescriptiveStatistics]).invoke(model_messages)
     return {
         "messages": [response],
         "changeme": state.get("changeme", ""),
@@ -87,9 +100,10 @@ graph = (StateGraph(State) .add_node("model",
                                                                      calculate_aerodynamics,
                                                                      CulMeshQuality,
                                                                      CulVelocityGradient,
-                                                                     cul_IntegrateVariables])) .add_edge(START,
-                                                                                                         "model") .add_conditional_edges("model",
-                                                                                                                                         should_continue,
-                                                                                                                                         {"tools": "tools",
-                                                                                                                                          END: END}) .add_edge("tools",
-                                                                                                                                                               "model") .compile(name="cfd post Agent"))
+                                                                     cul_IntegrateVariables,
+                                                                     cul_DescriptiveStatistics])) .add_edge(START,
+                                                                                                            "model") .add_conditional_edges("model",
+                                                                                                                                            should_continue,
+                                                                                                                                            {"tools": "tools",
+                                                                                                                                             END: END}) .add_edge("tools",
+                                                                                                                                                                  "model") .compile(name="cfd post Agent"))

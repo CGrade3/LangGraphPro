@@ -29,9 +29,12 @@ def analysis_cal_example_tool(dir_path: str) -> str:
     """
     Auto-detect CFD solver type from folder structure and run the matching analysis.
     args:
-        dir_path: Path to the CFD result folder.
+        dir_path: Path to the CFD result folder, not a single post-processing file.
 
     Returns JSON string with solver_type prepended to the analysis result.
+    The returned JSON may include ``file_message.file_name`` or
+    ``file_message.file_names``. Later tools that require a post-processing
+    file path should use that returned file path instead of reusing ``dir_path``.
     """
     solver_type = detect_solver(dir_path)
 
