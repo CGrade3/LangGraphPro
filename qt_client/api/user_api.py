@@ -124,6 +124,74 @@ def remove_user_agent(row_id: int, user_id: int) -> None:
     _raise(resp)
 
 
+def list_workflows(user_id: int) -> list[dict]:
+    resp = _SESSION.get(_url(f"/users/{user_id}/workflows"), timeout=_TIMEOUT)
+    _raise(resp)
+    return resp.json()
+
+
+def create_workflow(
+    user_id: int,
+    name: str,
+    description: str = "",
+    definition: dict | None = None,
+    pin_to_agents: bool = True,
+) -> dict:
+    resp = _SESSION.post(
+        _url(f"/users/{user_id}/workflows"),
+        json={
+            "name": name,
+            "description": description,
+            "definition": definition or {},
+            "pin_to_agents": pin_to_agents,
+        },
+        timeout=_TIMEOUT,
+    )
+    _raise(resp)
+    return resp.json()
+
+
+def get_workflow(user_id: int, workflow_id: str) -> dict:
+    resp = _SESSION.get(
+        _url(f"/users/{user_id}/workflows/{workflow_id}"),
+        timeout=_TIMEOUT,
+    )
+    _raise(resp)
+    return resp.json()
+
+
+def update_workflow(
+    user_id: int,
+    workflow_id: str,
+    *,
+    name: str | None = None,
+    description: str | None = None,
+    definition: dict | None = None,
+) -> dict:
+    payload: dict = {}
+    if name is not None:
+        payload["name"] = name
+    if description is not None:
+        payload["description"] = description
+    if definition is not None:
+        payload["definition"] = definition
+    resp = _SESSION.put(
+        _url(f"/users/{user_id}/workflows/{workflow_id}"),
+        json=payload,
+        timeout=_TIMEOUT,
+    )
+    _raise(resp)
+    return resp.json()
+
+
+def delete_workflow(user_id: int, workflow_id: str) -> None:
+    resp = _SESSION.delete(
+        _url(f"/users/{user_id}/workflows/{workflow_id}"),
+        timeout=_TIMEOUT,
+    )
+    _raise(resp)
+
+
 # ── User settings ──────────────────────────────────────────────────────────
 
 def get_user_settings(user_id: int) -> dict:

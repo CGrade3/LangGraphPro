@@ -34,6 +34,7 @@ from server.routers.agents import router as agents_router
 from server.routers.langgraph_runtime import router as langgraph_runtime_router
 from server.routers.threads import router as threads_router
 from server.routers.users import router as users_router
+from server.routers.workflows import router as workflows_router
 
 # ── Bootstrap ──────────────────────────────────────────────────────────────
 init_db()
@@ -58,6 +59,7 @@ app.include_router(agents_router)
 app.include_router(langgraph_runtime_router)
 app.include_router(threads_router)
 app.include_router(users_router)
+app.include_router(workflows_router)
 
 _logger = logging.getLogger("server.app")
 

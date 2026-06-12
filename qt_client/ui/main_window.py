@@ -25,6 +25,7 @@ from PyQt5.QtCore import QEvent, QObject, Qt, QThread, QTimer, QUrl, pyqtSignal
 from PyQt5.QtGui import QDesktopServices, QFont, QFontMetrics
 from PyQt5.QtWidgets import (
     QAction,
+    QDialog,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -50,12 +51,16 @@ from api.langgraph_client import (
     extract_text_from_event,
     get_messages_from_state,
     get_tool_approval_from_event,
+    get_workflow_message_from_event,
 )
 from api.tool_scanner import scan_tools
 from api.user_api import (
     add_thread,
+    create_workflow,
+    delete_workflow,
     delete_thread,
     get_base_url,
+    get_workflow,
     get_user_settings,
     get_thread_state_snapshot,
     get_threads,
@@ -64,11 +69,13 @@ from api.user_api import (
     save_thread_state_snapshot,
     touch_thread,
     update_thread_id,
+    update_workflow,
     update_working_folder,
     update_thread_title,
 )
 from ui.agent_picker_dialog import AgentPickerDialog
 from ui.config_window import ConfigWindow
+from ui.workflow_editor_dialog import WorkflowEditorDialog
 from ui.tool_approval_dialog import ToolApprovalPanel
 from ui.tools_dialog import ToolsDialog
 from ui.viewers import ViewerHost, build_default_viewer_registry
@@ -215,6 +222,7 @@ class StreamWorker(QObject):
     """Runs a LangGraph SSE stream in a background QThread."""
 
     token_received = pyqtSignal(str)
+    workflow_message_received = pyqtSignal(dict)
     run_finished = pyqtSignal()
     run_error = pyqtSignal(str)
     tool_approval_required = pyqtSignal(dict)
@@ -276,6 +284,10 @@ class StreamWorker(QObject):
                 if pending_tool:
                     self.tool_approval_required.emit(pending_tool)
                     return
+                workflow_message = get_workflow_message_from_event(event)
+                if workflow_message:
+                    self.workflow_message_received.emit(workflow_message)
+                    continue
                 token = extract_text_from_event(event)
                 if token:
                     self.token_received.emit(token)
@@ -393,6 +405,10 @@ _ROLE_DESCRIPTION = Qt.UserRole + 2  # str  – description
 # ─────────────────────────────────────────────────────────────────────────────
 # MainWindow
 # ─────────────────────────────────────────────────────────────────────────────
+
+_ROLE_ITEM_TYPE = Qt.UserRole + 3
+_ROLE_WORKFLOW_ID = Qt.UserRole + 4
+
 
 class MainWindow(QMainWindow):
     logout_requested = pyqtSignal()
@@ -551,6 +567,12 @@ class MainWindow(QMainWindow):
         add_agent_btn = _icon_btn("➕", "Add agent from pool")
         add_agent_btn.clicked.connect(self._open_agent_picker)
         row.addWidget(add_agent_btn)
+        add_workflow_btn = _icon_btn("🧩", "Create workflow")
+        add_workflow_btn.clicked.connect(self._create_workflow)
+        row.addWidget(add_workflow_btn)
+        edit_workflow_btn = _icon_btn("✎", "Edit selected workflow")
+        edit_workflow_btn.clicked.connect(self._edit_selected_workflow)
+        row.addWidget(edit_workflow_btn)
 
         del_agent_btn = _icon_btn(
             "🗑", "Remove selected agent\n(deletes all its conversations)")
@@ -1020,6 +1042,200 @@ class MainWindow(QMainWindow):
 
         return raw_id
 
+    @staticmethod
+    def _agent_icon(item_type: str) -> str:
+        return "🧩" if str(item_type or "").strip().lower() == "workflow" else "🤖"
+
+    def _workflow_assistant_choices(
+        self,
+        editing_workflow_id: str = "",
+    ) -> list[dict]:
+        assistants: list[dict] = []
+        seen: set[str] = set()
+
+        try:
+            pinned_rows = get_user_agents(self.user["id"])
+        except Exception:
+            pinned_rows = []
+
+        for row in pinned_rows:
+            raw_agent_id = str(row.get("agent_id") or "").strip()
+            name = str(row.get("agent_name") or raw_agent_id or "").strip()
+            desc = str(row.get("description") or "").strip()
+            item_type = str(row.get("item_type") or "assistant").strip().lower()
+            resolved_id = self._resolve_assistant_id(raw_agent_id, name, desc)
+            pool_entry = self._agent_pool_entry(resolved_id)
+            if not resolved_id or resolved_id == editing_workflow_id or resolved_id in seen:
+                continue
+            seen.add(resolved_id)
+            assistants.append(
+                {
+                    "assistant_id": resolved_id,
+                    "graph_id": str((pool_entry or {}).get("graph_id") or resolved_id),
+                    "name": name or resolved_id,
+                    "description": desc,
+                    "_display_name": f"{self._agent_icon(item_type)} {name or resolved_id}",
+                }
+            )
+
+        if not self._agent_pool:
+            try:
+                self._agent_pool = self.client.list_assistants()
+            except Exception:
+                self._agent_pool = []
+
+        for assistant in self._agent_pool:
+            assistant_id = str(assistant.get("assistant_id") or "").strip()
+            if not assistant_id or assistant_id == editing_workflow_id or assistant_id in seen:
+                continue
+            seen.add(assistant_id)
+            name = str(
+                assistant.get("_display_name")
+                or assistant.get("name")
+                or assistant.get("graph_id")
+                or assistant_id
+            ).strip()
+            desc = str(
+                assistant.get("_display_description")
+                or assistant.get("description")
+                or ""
+            ).strip()
+            assistants.append(
+                {
+                    "assistant_id": assistant_id,
+                    "graph_id": str(assistant.get("graph_id") or assistant_id),
+                    "name": name,
+                    "description": desc,
+                    "_display_name": f"{self._agent_icon('assistant')} {name}",
+                }
+            )
+
+        return assistants
+
+    def _workflow_tools_by_graph(self) -> dict[str, list[dict]]:
+        if not self._agent_pool:
+            try:
+                self._agent_pool = self.client.list_assistants()
+            except Exception:
+                self._agent_pool = []
+
+        graph_ids: set[str] = set()
+        for assistant in self._agent_pool:
+            graph_id = str(assistant.get("graph_id") or "").strip()
+            if graph_id and not graph_id.startswith("workflow:"):
+                graph_ids.add(graph_id)
+
+        return {
+            graph_id: scan_tools(_PROJECT_ROOT, graph_id=graph_id)
+            for graph_id in sorted(graph_ids)
+        }
+
+    def _select_agent_item(
+        self,
+        *,
+        workflow_id: str = "",
+        row_id: int = 0,
+        assistant_id: str = "",
+    ) -> None:
+        for index in range(self.agent_list.count()):
+            item = self.agent_list.item(index)
+            if item is None:
+                continue
+            if workflow_id and str(item.data(_ROLE_WORKFLOW_ID) or "") == workflow_id:
+                self.agent_list.setCurrentItem(item)
+                return
+            if row_id and int(item.data(_ROLE_ROW_ID) or 0) == row_id:
+                self.agent_list.setCurrentItem(item)
+                return
+            if assistant_id and str(item.data(_ROLE_AGENT_ID) or "") == assistant_id:
+                self.agent_list.setCurrentItem(item)
+                return
+
+    def _create_workflow(self) -> None:
+        dialog = WorkflowEditorDialog(
+            workflow=None,
+            assistants=self._workflow_assistant_choices(),
+            tools_by_graph=self._workflow_tools_by_graph(),
+            parent=self,
+        )
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        try:
+            payload = dialog.workflow_payload()
+            workflow = create_workflow(
+                self.user["id"],
+                payload["name"],
+                description=payload["description"],
+                definition=payload["definition"],
+                pin_to_agents=True,
+            )
+            self._load_my_agents()
+            self._select_agent_item(workflow_id=str(workflow.get("workflow_id") or ""))
+            self.status_bar.showMessage("Workflow created.", 4000)
+        except Exception as exc:
+            QMessageBox.critical(
+                self,
+                "Workflow",
+                f"Could not create workflow:\n{exc}",
+            )
+
+    def _edit_selected_workflow(self) -> None:
+        item = self.agent_list.currentItem()
+        if item is None:
+            QMessageBox.information(
+                self,
+                "Workflow",
+                "Please select a workflow first.",
+            )
+            return
+        item_type = str(item.data(_ROLE_ITEM_TYPE) or "assistant").strip().lower()
+        workflow_id = str(item.data(_ROLE_WORKFLOW_ID) or "").strip()
+        if item_type != "workflow" or not workflow_id:
+            QMessageBox.information(
+                self,
+                "Workflow",
+                "The selected item is not a workflow.",
+            )
+            return
+
+        try:
+            workflow = get_workflow(self.user["id"], workflow_id)
+        except Exception as exc:
+            QMessageBox.critical(
+                self,
+                "Workflow",
+                f"Could not load workflow:\n{exc}",
+            )
+            return
+
+        dialog = WorkflowEditorDialog(
+            workflow=workflow,
+            assistants=self._workflow_assistant_choices(editing_workflow_id=workflow_id),
+            tools_by_graph=self._workflow_tools_by_graph(),
+            parent=self,
+        )
+        if dialog.exec_() != QDialog.Accepted:
+            return
+
+        try:
+            payload = dialog.workflow_payload()
+            update_workflow(
+                self.user["id"],
+                workflow_id,
+                name=payload["name"],
+                description=payload["description"],
+                definition=payload["definition"],
+            )
+            self._load_my_agents()
+            self._select_agent_item(workflow_id=workflow_id)
+            self.status_bar.showMessage("Workflow updated.", 4000)
+        except Exception as exc:
+            QMessageBox.critical(
+                self,
+                "Workflow",
+                f"Could not update workflow:\n{exc}",
+            )
+
     def _populate_agent_list(self, rows: list) -> None:
         previous_agent_id = str(self._current_agent_id or "").strip()
         previous_row_id = int(self._current_user_agent_id or 0)
@@ -1027,6 +1243,8 @@ class MainWindow(QMainWindow):
         selected_item: Optional[QListWidgetItem] = None
         for row in (rows or []):
             raw_agent_id = str(row.get("agent_id") or "").strip()
+            item_type = str(row.get("item_type") or "assistant").strip().lower()
+            workflow_id = str(row.get("workflow_id") or "").strip()
             name = row.get("agent_name") or raw_agent_id or "?"
             desc = str(row.get("description") or "").strip()
             if not desc:
@@ -1044,9 +1262,14 @@ class MainWindow(QMainWindow):
             item.setData(_ROLE_AGENT_ID, resolved_agent_id or raw_agent_id)
             item.setData(_ROLE_ROW_ID, row["id"])
             item.setData(_ROLE_DESCRIPTION, desc)
+            item.setData(_ROLE_ITEM_TYPE, item_type)
+            item.setData(_ROLE_WORKFLOW_ID, workflow_id)
+            item.setText(f"  {self._agent_icon(item_type)}  {name}")
             tooltip = f"ID: {resolved_agent_id or raw_agent_id}"
             if raw_agent_id and resolved_agent_id and raw_agent_id != resolved_agent_id:
                 tooltip += f"\nLegacy ID: {raw_agent_id}"
+            if item_type == "workflow" and workflow_id:
+                tooltip += f"\nWorkflow: {workflow_id}"
             if desc:
                 tooltip += f"\n\n{desc[:200]}"
             item.setToolTip(tooltip)
@@ -1067,9 +1290,8 @@ class MainWindow(QMainWindow):
             self.agent_list.setCurrentItem(selected_item)
 
     def _agent_pool_description_for(self, assistant_id: str) -> str:
-        for ag in self._agent_pool:
-            if str(ag.get("assistant_id") or "") != assistant_id:
-                continue
+        ag = self._agent_pool_entry(assistant_id)
+        if ag is not None:
             desc = str(
                 ag.get("_display_description")
                 or ag.get("description")
@@ -1078,6 +1300,15 @@ class MainWindow(QMainWindow):
             if desc:
                 return desc
         return ""
+
+    def _agent_pool_entry(self, assistant_id: str) -> dict | None:
+        resolved_id = str(assistant_id or "").strip()
+        if not resolved_id:
+            return None
+        for ag in self._agent_pool:
+            if str(ag.get("assistant_id") or "").strip() == resolved_id:
+                return ag
+        return None
 
     def _on_agent_selected(self, current: QListWidgetItem, _prev) -> None:
         if not current:
@@ -1088,6 +1319,8 @@ class MainWindow(QMainWindow):
         self._current_agent_id = agent_id
         self._current_user_agent_id = current.data(_ROLE_ROW_ID) or 0
         desc = current.data(_ROLE_DESCRIPTION) or ""
+        item_type = str(current.data(_ROLE_ITEM_TYPE) or "assistant").strip().lower()
+        icon = self._agent_icon(item_type)
         name = current.text().strip()
         if desc:
             self.chat_title_label.setText(
@@ -1097,6 +1330,20 @@ class MainWindow(QMainWindow):
             )
         else:
             self.chat_title_label.setText(f"  🤖  {name}")
+        if desc:
+            self.chat_title_label.setText(
+                f"  {icon}  {name}"
+                f"<span style='color:#40506a; font-size:11px;'>"
+                f"  鈥? {desc[:80]}</span>"
+            )
+        else:
+            self.chat_title_label.setText(f"  {icon}  {name}")
+        title_suffix = (
+            f"<span style='color:#40506a; font-size:11px;'>  - {desc[:80]}</span>"
+            if desc
+            else ""
+        )
+        self.chat_title_label.setText(f"  {icon}  {name}{title_suffix}")
         self._refresh_conversations()
 
     # ──────────────────────────────────────────────────────────────
@@ -1154,6 +1401,8 @@ class MainWindow(QMainWindow):
             )
             return
         row_id = item.data(_ROLE_ROW_ID)
+        item_type = str(item.data(_ROLE_ITEM_TYPE) or "assistant").strip().lower()
+        workflow_id = str(item.data(_ROLE_WORKFLOW_ID) or "").strip()
         name = item.text().strip()
         reply = QMessageBox.warning(
             self,
@@ -1180,10 +1429,13 @@ class MainWindow(QMainWindow):
         self.conv_list.clear()
 
         try:
-            remove_user_agent(row_id, self.user["id"])
+            if item_type == "workflow" and workflow_id:
+                delete_workflow(self.user["id"], workflow_id)
+            else:
+                remove_user_agent(row_id, self.user["id"])
             self._load_my_agents()
             self.status_bar.showMessage(
-                "Removed agent and all its conversations.", 4000
+                "Removed item and all its conversations.", 4000
             )
         except Exception as exc:
             self._load_my_agents()
@@ -1545,6 +1797,7 @@ class MainWindow(QMainWindow):
         qthread = QThread(self)
         worker.moveToThread(qthread)
         worker.token_received.connect(self._on_token)
+        worker.workflow_message_received.connect(self._on_workflow_message)
         worker.run_finished.connect(self._on_stream_done)
         worker.run_error.connect(self._on_stream_error)
         worker.tool_approval_required.connect(self._on_tool_approval_required)
@@ -1578,6 +1831,25 @@ class MainWindow(QMainWindow):
             self._messages[-1]["content"] += token
         else:
             self._messages.append({"role": "assistant", "content": token})
+
+    def _on_workflow_message(self, message: dict) -> None:
+        role = str(message.get("role") or "assistant").strip().lower() or "assistant"
+        content = message.get("content", "")
+        if content is None:
+            content = ""
+        elif not isinstance(content, (str, list, dict)):
+            content = str(content)
+
+        if (
+            role == "assistant"
+            and self._messages
+            and self._messages[-1]["role"] == "assistant"
+            and not str(self._messages[-1].get("content") or "").strip()
+        ):
+            self._messages[-1]["content"] = content
+        else:
+            self._messages.append({"role": role, "content": content})
+        self._render_chat()
 
     def _render_tick(self) -> None:
         return

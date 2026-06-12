@@ -24,6 +24,7 @@ from __future__ import annotations
 import ast
 import glob
 import os
+import json
 
 _PATH_PARAM_HINT = (
     "Path values must use forward slashes `/`. "
@@ -72,11 +73,16 @@ def scan_tools(project_root: str, graph_id: str | None = None) -> list[dict]:
         return []
 
     tools: list[dict] = []
+    declared_names = _declared_tool_names(project_root, graph_id)
     for tools_dir in tools_dirs:
         for py_file in sorted(glob.glob(os.path.join(tools_dir, "*.py"))):
             if os.path.basename(py_file).startswith("_"):
                 continue          # skip __init__.py, __pycache__, etc.
-            tools.extend(_parse_file(py_file))
+            for tool in _parse_file(py_file):
+                name = str(tool.get("name") or "").strip()
+                if declared_names and name not in declared_names:
+                    continue
+                tools.append(tool)
     return tools
 
 
@@ -112,6 +118,53 @@ def _parse_file(filepath: str) -> list[dict]:
             "source_file": os.path.basename(filepath),
         })
     return tools
+
+
+def _declared_tool_names(project_root: str, graph_id: str | None) -> set[str]:
+    graph_key = str(graph_id or "").strip()
+    if not graph_key:
+        return set()
+    config_path = os.path.join(project_root, "langgraph.json")
+    try:
+        with open(config_path, encoding="utf-8") as f:
+            config = json.load(f)
+    except Exception:
+        return set()
+
+    graphs = config.get("graphs", {})
+    spec = str((graphs or {}).get(graph_key) or "").strip()
+    if not spec:
+        return set()
+    module_path, _, _attr = spec.partition(":")
+    if not module_path:
+        return set()
+    source_path = os.path.normpath(os.path.join(project_root, module_path))
+    try:
+        with open(source_path, encoding="utf-8") as f:
+            source = f.read()
+        tree = ast.parse(source, filename=source_path)
+    except Exception:
+        return set()
+
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        is_tool_node = (
+            isinstance(func, ast.Name) and func.id == "ToolNode"
+        ) or (
+            isinstance(func, ast.Attribute) and func.attr == "ToolNode"
+        )
+        if not is_tool_node or not node.args:
+            continue
+        first_arg = node.args[0]
+        if not isinstance(first_arg, (ast.List, ast.Tuple, ast.Set)):
+            continue
+        for item in first_arg.elts:
+            if isinstance(item, ast.Name):
+                names.add(item.id)
+    return names
 
 
 def _tool_name(node: ast.FunctionDef) -> str | None:

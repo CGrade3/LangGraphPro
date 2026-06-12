@@ -3,3 +3,4 @@ PyQt5-tools
 fastapi 
 uvicorn
 numpy
+NodeGraphQt

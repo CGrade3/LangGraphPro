@@ -31,6 +31,7 @@ def reset_db() -> None:
     with _get_conn() as conn:
         conn.executescript(
             """
+            DROP TABLE IF EXISTS workflows;
             DROP TABLE IF EXISTS graph_threads;
             DROP TABLE IF EXISTS user_threads;
             DROP TABLE IF EXISTS user_agents;
@@ -59,6 +60,8 @@ def init_db() -> None:
                 agent_id    TEXT    NOT NULL,
                 agent_name  TEXT    NOT NULL DEFAULT '',
                 description TEXT    NOT NULL DEFAULT '',
+                item_type   TEXT    NOT NULL DEFAULT 'assistant',
+                workflow_id TEXT    NOT NULL DEFAULT '',
                 pinned_at   TEXT    NOT NULL
             );
 
@@ -82,6 +85,16 @@ def init_db() -> None:
                 created_at    TEXT NOT NULL,
                 updated_at    TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS workflows (
+                workflow_id   TEXT PRIMARY KEY,
+                user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                name          TEXT NOT NULL,
+                description   TEXT NOT NULL DEFAULT '',
+                definition_json TEXT NOT NULL DEFAULT '{}',
+                created_at    TEXT NOT NULL,
+                updated_at    TEXT NOT NULL
+            );
             """
         )
 
@@ -89,6 +102,8 @@ def init_db() -> None:
             "ALTER TABLE user_threads ADD COLUMN user_agent_id INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE user_threads ADD COLUMN state_json TEXT NOT NULL DEFAULT '{}'",
             "ALTER TABLE users ADD COLUMN working_folder TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE user_agents ADD COLUMN item_type TEXT NOT NULL DEFAULT 'assistant'",
+            "ALTER TABLE user_agents ADD COLUMN workflow_id TEXT NOT NULL DEFAULT ''",
         )
         for sql in migrations:
             try:
@@ -160,15 +175,17 @@ def add_user_agent(
     agent_id: str,
     agent_name: str,
     description: str = "",
+    item_type: str = "assistant",
+    workflow_id: str = "",
 ) -> dict:
     """Pin an agent to the user's personal list."""
     now = datetime.now().isoformat()
     with _get_conn() as conn:
         cursor = conn.execute(
             "INSERT INTO user_agents "
-            "(user_id, agent_id, agent_name, description, pinned_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (user_id, agent_id, agent_name, description, now),
+            "(user_id, agent_id, agent_name, description, item_type, workflow_id, pinned_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (user_id, agent_id, agent_name, description, item_type, workflow_id, now),
         )
         row = conn.execute(
             "SELECT * FROM user_agents WHERE id = ?",
@@ -185,6 +202,135 @@ def get_user_agents(user_id: int) -> list[dict]:
             (user_id,),
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+def create_workflow(
+    user_id: int,
+    workflow_id: str,
+    name: str,
+    description: str = "",
+    definition: dict | None = None,
+) -> dict:
+    now = datetime.now().isoformat()
+    raw_definition = json.dumps(definition or {}, ensure_ascii=False)
+    with _get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO workflows
+            (workflow_id, user_id, name, description, definition_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (workflow_id, user_id, name, description, raw_definition, now, now),
+        )
+        row = conn.execute(
+            "SELECT * FROM workflows WHERE workflow_id = ? AND user_id = ?",
+            (workflow_id, user_id),
+        ).fetchone()
+    return _workflow_row_to_dict(row)
+
+
+def update_workflow(
+    user_id: int,
+    workflow_id: str,
+    *,
+    name: str | None = None,
+    description: str | None = None,
+    definition: dict | None = None,
+) -> dict | None:
+    current = get_workflow(user_id, workflow_id)
+    if current is None:
+        return None
+    next_name = str(name if name is not None else current["name"])
+    next_description = str(
+        description if description is not None else current["description"]
+    )
+    next_definition = definition if definition is not None else current["definition"]
+    now = datetime.now().isoformat()
+    raw_definition = json.dumps(next_definition or {}, ensure_ascii=False)
+    with _get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE workflows
+            SET name = ?, description = ?, definition_json = ?, updated_at = ?
+            WHERE workflow_id = ? AND user_id = ?
+            """,
+            (next_name, next_description, raw_definition, now, workflow_id, user_id),
+        )
+        conn.execute(
+            """
+            UPDATE user_agents
+            SET agent_name = ?, description = ?
+            WHERE user_id = ? AND workflow_id = ?
+            """,
+            (next_name, next_description, user_id, workflow_id),
+        )
+        row = conn.execute(
+            "SELECT * FROM workflows WHERE workflow_id = ? AND user_id = ?",
+            (workflow_id, user_id),
+        ).fetchone()
+    return _workflow_row_to_dict(row)
+
+
+def get_workflow(user_id: int, workflow_id: str) -> dict | None:
+    with _get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM workflows WHERE workflow_id = ? AND user_id = ?",
+            (workflow_id, user_id),
+        ).fetchone()
+    return _workflow_row_to_dict(row)
+
+
+def list_workflows(user_id: int) -> list[dict]:
+    with _get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM workflows WHERE user_id = ? ORDER BY updated_at DESC",
+            (user_id,),
+        ).fetchall()
+    return [_workflow_row_to_dict(row) for row in rows if row is not None]
+
+
+def get_workflow_by_id(workflow_id: str) -> dict | None:
+    with _get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM workflows WHERE workflow_id = ?",
+            (workflow_id,),
+        ).fetchone()
+    return _workflow_row_to_dict(row)
+
+
+def delete_workflow(user_id: int, workflow_id: str) -> None:
+    with _get_conn() as conn:
+        agent_rows = conn.execute(
+            "SELECT id FROM user_agents WHERE user_id = ? AND workflow_id = ?",
+            (user_id, workflow_id),
+        ).fetchall()
+        for agent_row in agent_rows:
+            conn.execute(
+                "DELETE FROM user_threads WHERE user_agent_id = ? AND user_id = ?",
+                (int(agent_row["id"]), user_id),
+            )
+        conn.execute(
+            "DELETE FROM user_agents WHERE user_id = ? AND workflow_id = ?",
+            (user_id, workflow_id),
+        )
+        conn.execute(
+            "DELETE FROM workflows WHERE user_id = ? AND workflow_id = ?",
+            (user_id, workflow_id),
+        )
+
+
+def _workflow_row_to_dict(row: sqlite3.Row | None) -> dict | None:
+    if row is None:
+        return None
+    return {
+        "workflow_id": str(row["workflow_id"] or ""),
+        "user_id": int(row["user_id"] or 0),
+        "name": str(row["name"] or ""),
+        "description": str(row["description"] or ""),
+        "definition": _decode_json(str(row["definition_json"] or "{}")),
+        "created_at": str(row["created_at"] or ""),
+        "updated_at": str(row["updated_at"] or ""),
+    }
 
 
 def remove_user_agent(row_id: int, user_id: int) -> None:
@@ -406,6 +552,25 @@ def bind_graph_thread(thread_id: str, assistant_id: str, graph_id: str) -> dict 
             WHERE thread_id = ?
             """,
             (assistant_id, graph_id, now, thread_id),
+        )
+        row = conn.execute(
+            "SELECT * FROM graph_threads WHERE thread_id = ?",
+            (thread_id,),
+        ).fetchone()
+    return _graph_thread_row_to_dict(row)
+
+
+def update_graph_thread_metadata(thread_id: str, metadata: dict | None = None) -> dict | None:
+    now = datetime.now().isoformat()
+    raw_metadata = json.dumps(metadata or {}, ensure_ascii=False)
+    with _get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE graph_threads
+            SET metadata_json = ?, updated_at = ?
+            WHERE thread_id = ?
+            """,
+            (raw_metadata, now, thread_id),
         )
         row = conn.execute(
             "SELECT * FROM graph_threads WHERE thread_id = ?",

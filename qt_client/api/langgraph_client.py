@@ -450,6 +450,13 @@ def get_tool_approval_from_event(event: dict) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def get_workflow_message_from_event(event: dict) -> dict | None:
+    if event.get("event") != "workflow_message":
+        return None
+    data = event.get("data")
+    return data if isinstance(data, dict) else None
+
+
 def get_messages_from_state(state: dict) -> list[dict]:
     """
     Extract the 'messages' list from a LangGraph state dict.
